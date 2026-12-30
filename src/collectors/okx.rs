@@ -1,0 +1,553 @@
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use tokio::sync::mpsc;
+
+use crate::config::PassphraseCreds;
+use crate::sign;
+use crate::types::{
+    CollectorEvent, Exchange, PoolKind, PoolSnapshot, RatePeriod, estimate_usdt_value,
+    parse_non_neg_f64, parse_okx_quota, parse_opt_rate,
+};
+
+const OKX_BASE_URL: &str = "https://www.okx.com";
+const OKX_TICKERS_PATH: &str = "/api/v5/market/tickers?instType=SPOT";
+const OKX_POOLS: [(PoolKind, &str); 2] = [
+    (
+        PoolKind::MarketLoan,
+        "/api/v5/account/interest-limits?type=2",
+    ),
+    (PoolKind::VipLoan, "/api/v5/account/interest-limits?type=1"),
+];
+const INTER_POOL_DELAY_MS: u64 = 500;
+const BACKOFF_BASE_MS: u64 = 2_000;
+const BACKOFF_MAX_MS: u64 = 120_000;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OkxEnvelope {
+    code: String,
+    msg: Option<String>,
+    data: Option<serde_json::Value>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OkxTickerItem {
+    #[serde(rename = "instId")]
+    inst_id: String,
+    last: Option<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OkxSurplusDetails {
+    #[serde(rename = "platRemainingQuota")]
+    plat_remaining_quota: Option<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OkxInterestRecord {
+    ccy: String,
+    rate: String,
+    #[serde(rename = "interestRate")]
+    interest_rate: String,
+    #[serde(rename = "platRemainingQuota")]
+    plat_remaining_quota: Option<String>,
+    #[serde(rename = "surplusLmtDetails")]
+    surplus_lmt_details: Option<OkxSurplusDetails>,
+}
+#[derive(Deserialize)]
+struct OkxDataItem {
+    #[serde(default)]
+    records: Option<Vec<OkxInterestRecord>>,
+    #[serde(flatten)]
+    flat: OkxInterestRecord,
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn ensure_okx_ok(raw_json: &str, endpoint: &str) -> Result<serde_json::Value, String> {
+    let env: OkxEnvelope =
+        serde_json::from_str(raw_json).map_err(|e| format!("okx {endpoint} json: {e}"))?;
+    if env.code != "0" {
+        let msg = env.msg.unwrap_or_default();
+        return Err(format!("okx {endpoint} error code {}: {msg}", env.code));
+    }
+    env.data
+        .ok_or_else(|| format!("okx {endpoint} missing data"))
+}
+
+pub fn build_okx_headers(
+    creds: &PassphraseCreds,
+    request_path: &str,
+    now_ms: u64,
+) -> Result<[(&'static str, String); 4], String> {
+    if !creds.is_configured() {
+        return Err("okx credentials are not configured".to_string());
+    }
+    let iso_ts = sign::okx_iso_timestamp(now_ms)?;
+    let prehash = format!("{iso_ts}GET{request_path}");
+    let sig = sign::hmac_sha256_base64(creds.api_secret.trim(), &prehash)?;
+    Ok([
+        ("OK-ACCESS-KEY", creds.api_key.trim().to_string()),
+        ("OK-ACCESS-SIGN", sig),
+        ("OK-ACCESS-TIMESTAMP", iso_ts),
+        ("OK-ACCESS-PASSPHRASE", creds.passphrase.trim().to_string()),
+    ])
+}
+
+pub fn parse_okx_tickers(raw_json: &str) -> Result<HashMap<String, f64>, String> {
+    let data_val = ensure_okx_ok(raw_json, "tickers")?;
+    let items: Vec<OkxTickerItem> =
+        serde_json::from_value(data_val).map_err(|e| format!("okx tickers data: {e}"))?;
+    let mut prices = HashMap::new();
+    for item in items {
+        if let Some(base) = item.inst_id.trim().strip_suffix("-USDT")
+            && !base.is_empty()
+            && let Some(raw_last) = item.last.as_deref()
+            && let Ok(price) = parse_non_neg_f64(raw_last)
+            && price > 0.0
+        {
+            prices.insert(base.to_ascii_uppercase(), price);
+        }
+    }
+    Ok(prices)
+}
+
+fn resolve_okx_quota_raw(rec: &OkxInterestRecord) -> Result<Option<&str>, &'static str> {
+    let top = rec.plat_remaining_quota.as_deref();
+    let nested = rec
+        .surplus_lmt_details
+        .as_ref()
+        .and_then(|d| d.plat_remaining_quota.as_deref());
+    if top.is_none() && nested.is_none() {
+        return Err("missing platRemainingQuota");
+    }
+    Ok(top
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| nested.filter(|s| !s.trim().is_empty())))
+}
+
+fn parse_okx_record(
+    rec: &OkxInterestRecord,
+    pool: PoolKind,
+    prices: &HashMap<String, f64>,
+    now_ms: u64,
+) -> Result<Option<PoolSnapshot>, String> {
+    let asset = rec.ccy.trim().to_ascii_uppercase();
+    if asset.is_empty() {
+        return Err("okx interest-limits record missing ccy".to_string());
+    }
+    let Some(raw_quota) = resolve_okx_quota_raw(rec).map_err(|e| format!("okx {asset} {e}"))?
+    else {
+        return Ok(None);
+    };
+    let (available, quota_bound) =
+        parse_okx_quota(raw_quota).map_err(|e| format!("okx {asset} quota: {e}"))?;
+    let rate_str = if !rec.rate.trim().is_empty() {
+        &rec.rate
+    } else {
+        &rec.interest_rate
+    };
+    let raw_rate = parse_opt_rate(rate_str).map_err(|e| format!("okx {asset} rate: {e}"))?;
+    let apr = match raw_rate {
+        Some(r) => Some(
+            RatePeriod::Daily
+                .to_apr(r)
+                .ok_or_else(|| format!("okx {asset} non-finite apr"))?,
+        ),
+        None => None,
+    };
+    let (usdt_price, usdt_value) = estimate_usdt_value(&asset, available, prices);
+    Ok(Some(PoolSnapshot {
+        exchange: Exchange::Okx,
+        pool,
+        asset,
+        available,
+        quota_bound,
+        usdt_price,
+        usdt_value,
+        apr,
+        raw_rate,
+        raw_rate_period: raw_rate.map(|_| RatePeriod::Daily),
+        source_ts_ms: now_ms,
+    }))
+}
+
+pub fn parse_okx_interest_limits(
+    raw_json: &str,
+    pool: PoolKind,
+    prices: &HashMap<String, f64>,
+    now_ms: u64,
+) -> Result<Vec<PoolSnapshot>, String> {
+    let data_val = ensure_okx_ok(raw_json, "interest-limits")?;
+    let items: Vec<OkxDataItem> =
+        serde_json::from_value(data_val).map_err(|e| format!("okx interest-limits data: {e}"))?;
+    let mut snapshots = Vec::new();
+    for item in items {
+        let slice = item
+            .records
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&item.flat));
+        for rec in slice {
+            if let Some(snap) = parse_okx_record(rec, pool, prices, now_ms)? {
+                snapshots.push(snap);
+            }
+        }
+    }
+    Ok(snapshots)
+}
+
+async fn get_text(
+    client: &reqwest::Client,
+    url: &str,
+    headers: Option<&[(&str, String)]>,
+) -> Result<String, String> {
+    let mut req = client.get(url);
+    for (k, v) in headers.unwrap_or(&[]) {
+        req = req.header(*k, v);
+    }
+    let resp = req.send().await.map_err(|e| format!("okx ({url}): {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("okx body ({url}): {e}"))?;
+    if !status.is_success() {
+        let snippet: String = body.trim().chars().take(160).collect();
+        return Err(format!("okx HTTP {} ({url}): {snippet}", status.as_u16()));
+    }
+    Ok(body)
+}
+
+async fn fetch_okx_pool(
+    client: &reqwest::Client,
+    creds: &PassphraseCreds,
+    base_url: &str,
+    target: (PoolKind, &str),
+    prices: &HashMap<String, f64>,
+) -> Result<(u64, Vec<PoolSnapshot>), String> {
+    let (pool, request_path) = target;
+    let now_ms = unix_now_ms();
+    let hdrs = build_okx_headers(creds, request_path, now_ms)?;
+    let body = get_text(client, &format!("{base_url}{request_path}"), Some(&hdrs)).await?;
+    let snapshots = parse_okx_interest_limits(&body, pool, prices, now_ms)?;
+    Ok((now_ms, snapshots))
+}
+
+async fn poll_okx_round(
+    client: &reqwest::Client,
+    creds: &PassphraseCreds,
+    base_url: &str,
+    tx: &mpsc::Sender<CollectorEvent>,
+) -> Result<bool, ()> {
+    let prices = get_text(client, &format!("{base_url}{OKX_TICKERS_PATH}"), None)
+        .await
+        .and_then(|b| parse_okx_tickers(&b))
+        .unwrap_or_default();
+    let mut successes = 0_usize;
+    let mut rate_limited = false;
+
+    for (idx, &target) in OKX_POOLS.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(INTER_POOL_DELAY_MS)).await;
+        }
+        let event = match fetch_okx_pool(client, creds, base_url, target, &prices).await {
+            Ok((fetched_at_ms, snapshots)) => {
+                successes += 1;
+                CollectorEvent::PoolBatch {
+                    exchange: Exchange::Okx,
+                    pool: target.0,
+                    fetched_at_ms,
+                    snapshots,
+                }
+            }
+            Err(message) => {
+                rate_limited |= message.contains("HTTP 429") || message.contains("code 50011");
+                CollectorEvent::PoolError {
+                    exchange: Exchange::Okx,
+                    pool: target.0,
+                    failed_at_ms: unix_now_ms(),
+                    message,
+                }
+            }
+        };
+        if tx.send(event).await.is_err() {
+            return Err(());
+        }
+    }
+    Ok(successes == 0 || rate_limited)
+}
+
+pub async fn run_okx_collector(
+    client: reqwest::Client,
+    creds: PassphraseCreds,
+    poll_interval_secs: u64,
+    tx: mpsc::Sender<CollectorEvent>,
+) {
+    if !creds.is_configured() {
+        for (pool, _) in OKX_POOLS {
+            let ev = CollectorEvent::PoolUnconfigured {
+                exchange: Exchange::Okx,
+                pool,
+            };
+            if tx.send(ev).await.is_err() {
+                return;
+            }
+        }
+        return;
+    }
+    let base_sleep_ms = poll_interval_secs.max(1).saturating_mul(1_000);
+    let mut failures: u32 = 0;
+
+    loop {
+        let Ok(should_backoff) = poll_okx_round(&client, &creds, OKX_BASE_URL, &tx).await else {
+            return;
+        };
+        let sleep_ms = if should_backoff {
+            failures = failures.saturating_add(1);
+            sign::backoff_delay_ms(failures, BACKOFF_BASE_MS, BACKOFF_MAX_MS)
+        } else {
+            failures = 0;
+            base_sleep_ms
+        };
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+
+    use super::*;
+    use crate::types::QuotaBound;
+
+    #[test]
+    fn okx_headers_are_deterministic_and_use_rfc3339_millis() {
+        let creds = PassphraseCreds {
+            api_key: " okx_key ".to_string(),
+            api_secret: " okx_secret ".to_string(),
+            passphrase: " okx_pass ".to_string(),
+        };
+        let path = "/api/v5/account/interest-limits?type=2";
+        let hdrs = build_okx_headers(&creds, path, 1_704_067_200_123).unwrap();
+        let map: HashMap<&str, &str> = hdrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+        assert_eq!(map["OK-ACCESS-KEY"], "okx_key");
+        assert_eq!(map["OK-ACCESS-PASSPHRASE"], "okx_pass");
+        assert_eq!(map["OK-ACCESS-TIMESTAMP"], "2024-01-01T00:00:00.123Z");
+        assert_eq!(
+            map["OK-ACCESS-SIGN"],
+            sign::hmac_sha256_base64(
+                "okx_secret",
+                "2024-01-01T00:00:00.123ZGET/api/v5/account/interest-limits?type=2"
+            )
+            .unwrap()
+        );
+        assert!(build_okx_headers(&PassphraseCreds::default(), path, 0).is_err());
+    }
+
+    #[test]
+    fn parses_okx_tickers_and_nested_lower_bound_vs_exact_quotas() {
+        let tickers_json = r#"{
+            "code": "0",
+            "data": [
+                {"instId": "BTC-USDT", "last": "95000.1"},
+                {"instId": "ETH-USDT", "last": "3300.0"},
+                {"instId": "ETH-BTC", "last": "0.035"}
+            ]
+        }"#;
+        let prices = parse_okx_tickers(tickers_json).unwrap();
+        assert_eq!(prices.len(), 2);
+        assert_eq!(prices["BTC"], 95_000.1);
+
+        let limits_json = r#"{
+            "code": "0",
+            "msg": "",
+            "data": [{
+                "debt": "0",
+                "records": [
+                    {"ccy": "BTC", "rate": "0.0001", "platRemainingQuota": ">1000"},
+                    {"ccy": "ETH", "interestRate": "0.0002", "surplusLmtDetails": {"platRemainingQuota": "480.25"}}
+                ]
+            }]
+        }"#;
+        let snaps = parse_okx_interest_limits(
+            limits_json,
+            PoolKind::MarketLoan,
+            &prices,
+            1_700_000_000_555,
+        )
+        .unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].asset, "BTC");
+        assert_eq!(snaps[0].available, 1000.0);
+        assert_eq!(snaps[0].quota_bound, QuotaBound::LowerBound);
+        assert_eq!(snaps[0].usdt_value, Some(95_000_100.0));
+        assert!((snaps[0].apr.unwrap() - 0.0365).abs() < 1e-12);
+        assert_eq!(snaps[0].raw_rate_period, Some(RatePeriod::Daily));
+
+        assert_eq!(snaps[1].asset, "ETH");
+        assert_eq!(snaps[1].available, 480.25);
+        assert_eq!(snaps[1].quota_bound, QuotaBound::Exact);
+        assert!((snaps[1].apr.unwrap() - 0.073).abs() < 1e-12);
+    }
+
+    #[test]
+    fn parses_okx_empty_quota_skip_and_flat_records() {
+        let nested_json = r#"{
+            "code": "0",
+            "data": [{
+                "records": [
+                    {"ccy": "LUNA", "rate": "0.0005", "platRemainingQuota": ""},
+                    {"ccy": "USDT", "rate": "", "platRemainingQuota": "250000"}
+                ]
+            }]
+        }"#;
+        let snaps =
+            parse_okx_interest_limits(nested_json, PoolKind::MarketLoan, &HashMap::new(), 10)
+                .unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].asset, "USDT");
+        assert_eq!(snaps[0].usdt_value, Some(250_000.0));
+        assert_eq!(snaps[0].apr, None);
+
+        let flat_json = r#"{
+            "code": "0",
+            "data": [{"ccy": "BTC", "rate": "0.0001", "platRemainingQuota": "950.5"}]
+        }"#;
+        let flat =
+            parse_okx_interest_limits(flat_json, PoolKind::VipLoan, &HashMap::new(), 42).unwrap();
+        assert_eq!(flat.len(), 1);
+        assert_eq!(flat[0].pool, PoolKind::VipLoan);
+        assert_eq!(flat[0].available, 950.5);
+        assert_eq!(flat[0].quota_bound, QuotaBound::Exact);
+    }
+
+    #[test]
+    fn rejects_okx_error_codes_and_corrupt_numbers() {
+        let rate_err = r#"{"code":"50011","msg":"Requests too frequent","data":[]}"#;
+        let err = parse_okx_interest_limits(rate_err, PoolKind::MarketLoan, &HashMap::new(), 1)
+            .unwrap_err();
+        assert!(err.contains("50011"));
+        assert!(parse_okx_tickers(rate_err).unwrap_err().contains("50011"));
+        assert!(
+            parse_okx_interest_limits(
+                r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001"}]}]}"#,
+                PoolKind::MarketLoan,
+                &HashMap::new(),
+                1
+            )
+            .is_err()
+        );
+
+        for bad_quota in [">", ">-50", "-0.01", "NaN", ">NaN", "inf", "corrupt"] {
+            let payload = format!(
+                r#"{{"code":"0","data":[{{"records":[{{"ccy":"BTC","rate":"0.0001","platRemainingQuota":"{bad_quota}"}}]}}]}}"#
+            );
+            assert!(
+                parse_okx_interest_limits(&payload, PoolKind::MarketLoan, &HashMap::new(), 1)
+                    .is_err(),
+                "expected err for quota {bad_quota}"
+            );
+        }
+
+        for bad_rate in ["-0.0001", "NaN", "inf"] {
+            let payload = format!(
+                r#"{{"code":"0","data":[{{"records":[{{"ccy":"BTC","rate":"{bad_rate}","platRemainingQuota":"100"}}]}}]}}"#
+            );
+            assert!(
+                parse_okx_interest_limits(&payload, PoolKind::VipLoan, &HashMap::new(), 1).is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfigured_okx_emits_both_unconfigured_events() {
+        let client = sign::build_http_client(5, None).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        run_okx_collector(client, PassphraseCreds::default(), 60, tx).await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            CollectorEvent::PoolUnconfigured {
+                exchange: Exchange::Okx,
+                pool: PoolKind::MarketLoan,
+            }
+        );
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            CollectorEvent::PoolUnconfigured {
+                exchange: Exchange::Okx,
+                pool: PoolKind::VipLoan,
+            }
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn configured_okx_polls_both_pools_and_flags_rate_limit_backoff() {
+        let app = Router::new()
+            .route(
+                "/api/v5/market/tickers",
+                get(|| async { r#"{"code":"0","data":[{"instId":"BTC-USDT","last":"90000"}]}"# }),
+            )
+            .route(
+                "/api/v5/account/interest-limits",
+                get(
+                    |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                        assert!(headers.contains_key("OK-ACCESS-SIGN"));
+                        match params.get("type").map(String::as_str) {
+                            Some("2") => {
+                                r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","platRemainingQuota":">1000"}]}]}"#
+                            }
+                            Some("1") => r#"{"code":"50011","msg":"Requests too frequent"}"#,
+                            _ => r#"{"code":"50000","msg":"bad type"}"#,
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = sign::build_http_client(5, None).unwrap();
+        let creds = PassphraseCreds {
+            api_key: "k".to_string(),
+            api_secret: "s".to_string(),
+            passphrase: "p".to_string(),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let should_backoff = poll_okx_round(&client, &creds, &base_url, &tx)
+            .await
+            .unwrap();
+        assert!(should_backoff);
+
+        let ev1 = rx.recv().await.unwrap();
+        let ev2 = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev1,
+            CollectorEvent::PoolBatch {
+                exchange: Exchange::Okx,
+                pool: PoolKind::MarketLoan,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ev2,
+            CollectorEvent::PoolError {
+                exchange: Exchange::Okx,
+                pool: PoolKind::VipLoan,
+                ..
+            }
+        ));
+    }
+}
