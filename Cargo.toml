@@ -1,0 +1,38 @@
+[package]
+name = "borrow_mon"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[lints.rust]
+dead_code = "deny"
+unused_must_use = "deny"
+unused_imports = "deny"
+trivial_numeric_casts = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+# Ban implicit panics and unfinished placeholders in production code
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+# Ban over-abstraction and wasteful allocation/cloning patterns
+box_collection = "deny"
+rc_buffer = "deny"
+redundant_clone = "deny"
+needless_pass_by_value = "warn"
+large_enum_variant = "deny"
+needless_collect = "deny"
+manual_let_else = "warn"
+uninlined_format_args = "warn"
+
+# Enforce small, flat, readable functions (thresholds in clippy.toml)
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+type_complexity = "deny"
