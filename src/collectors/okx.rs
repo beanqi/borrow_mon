@@ -52,6 +52,8 @@ struct OkxInterestRecord {
     interest_rate: String,
     #[serde(rename = "platRemainingQuota")]
     plat_remaining_quota: Option<String>,
+    #[serde(rename = "surplusLmt")]
+    surplus_lmt: Option<String>,
     #[serde(rename = "surplusLmtDetails")]
     surplus_lmt_details: Option<OkxSurplusDetails>,
 }
@@ -117,12 +119,14 @@ fn resolve_okx_quota_raw(rec: &OkxInterestRecord) -> Result<Option<&str>, &'stat
         .surplus_lmt_details
         .as_ref()
         .and_then(|d| d.plat_remaining_quota.as_deref());
-    if top.is_none() && nested.is_none() {
-        return Err("missing platRemainingQuota");
+    let surplus = rec.surplus_lmt.as_deref();
+    if top.is_none() && nested.is_none() && surplus.is_none() {
+        return Err("missing platRemainingQuota and surplusLmt");
     }
     Ok(top
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| nested.filter(|s| !s.trim().is_empty())))
+        .or_else(|| nested.filter(|s| !s.trim().is_empty()))
+        .or_else(|| surplus.filter(|s| !s.trim().is_empty())))
 }
 
 fn parse_okx_record(
@@ -180,6 +184,12 @@ pub fn parse_okx_interest_limits(
     let data_val = ensure_okx_ok(raw_json, "interest-limits")?;
     let items: Vec<OkxDataItem> =
         serde_json::from_value(data_val).map_err(|e| format!("okx interest-limits data: {e}"))?;
+    if items.is_empty() {
+        return Err("okx interest-limits returned empty data".to_string());
+    }
+    let all_explicit_empty = items
+        .iter()
+        .all(|it| it.records.as_ref().is_some_and(Vec::is_empty));
     let mut snapshots = Vec::new();
     for item in items {
         let slice = item
@@ -192,7 +202,7 @@ pub fn parse_okx_interest_limits(
             }
         }
     }
-    if snapshots.is_empty() {
+    if snapshots.is_empty() && !(pool == PoolKind::VipLoan && all_explicit_empty) {
         return Err("okx interest-limits returned empty coin catalog".to_string());
     }
     Ok(snapshots)
@@ -409,6 +419,34 @@ mod tests {
         assert_eq!(flat[0].pool, PoolKind::VipLoan);
         assert_eq!(flat[0].available, 950.5);
         assert_eq!(flat[0].quota_bound, QuotaBound::Exact);
+
+        let live_surplus_json = r#"{
+            "code": "0",
+            "msg": "",
+            "data": [{
+                "debt": "0",
+                "records": [
+                    {"ccy": "BTC", "rate": "0.00001392", "loanQuota": "175", "surplusLmt": "175", "surplusLmtDetails": {}},
+                    {"ccy": "USDT", "rate": "0.00008784", "loanQuota": "1000000", "surplusLmt": "1000000", "surplusLmtDetails": {}}
+                ]
+            }]
+        }"#;
+        let surplus_snaps =
+            parse_okx_interest_limits(live_surplus_json, PoolKind::MarketLoan, &HashMap::new(), 99)
+                .unwrap();
+        assert_eq!(surplus_snaps.len(), 2);
+        assert_eq!(surplus_snaps[0].available, 175.0);
+        assert_eq!(surplus_snaps[1].available, 1_000_000.0);
+
+        let non_vip_empty = r#"{"code":"0","msg":"","data":[{"debt":"0","records":[]}]}"#;
+        let vip_empty =
+            parse_okx_interest_limits(non_vip_empty, PoolKind::VipLoan, &HashMap::new(), 99)
+                .unwrap();
+        assert!(vip_empty.is_empty());
+        assert!(
+            parse_okx_interest_limits(non_vip_empty, PoolKind::MarketLoan, &HashMap::new(), 99)
+                .is_err()
+        );
     }
 
     #[test]

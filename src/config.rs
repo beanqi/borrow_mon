@@ -195,34 +195,35 @@ impl AppConfig {
         self.apply_env_lookup(|key| std::env::var(key).ok());
     }
 
-    pub fn load_from_path_with_env<F>(path: Option<&Path>, get_env: F) -> Result<Self, String>
+    fn read_toml_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+        toml::from_str(&raw).map_err(|e| format!("failed to parse config {}: {e}", path.display()))
+    }
+
+    pub fn load_with_default_and_env<F>(
+        path: Option<&Path>,
+        default_path: &Path,
+        get_env: F,
+    ) -> Result<Self, String>
     where
         F: FnMut(&str) -> Option<String>,
     {
         let mut cfg = match path {
-            Some(explicit) => {
-                let raw = fs::read_to_string(explicit)
-                    .map_err(|e| format!("failed to read config {}: {e}", explicit.display()))?;
-                toml::from_str(&raw)
-                    .map_err(|e| format!("failed to parse config {}: {e}", explicit.display()))?
-            }
-            None => {
-                let default_path = Path::new(DEFAULT_CONFIG_PATH);
-                if default_path.exists() {
-                    let raw = fs::read_to_string(default_path).map_err(|e| {
-                        format!("failed to read config {}: {e}", default_path.display())
-                    })?;
-                    toml::from_str(&raw).map_err(|e| {
-                        format!("failed to parse config {}: {e}", default_path.display())
-                    })?
-                } else {
-                    Self::default()
-                }
-            }
+            Some(explicit) => Self::read_toml_file(explicit)?,
+            None if default_path.exists() => Self::read_toml_file(default_path)?,
+            None => Self::default(),
         };
         cfg.apply_env_lookup(get_env);
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn load_from_path_with_env<F>(path: Option<&Path>, get_env: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::load_with_default_and_env(path, Path::new(DEFAULT_CONFIG_PATH), get_env)
     }
 
     pub fn load_from_path(path: Option<&Path>) -> Result<Self, String> {
@@ -327,14 +328,15 @@ mod tests {
 
     #[test]
     fn load_from_path_handles_missing_default_and_explicit_file() {
-        let fallback = AppConfig::load_from_path_with_env(None, |_| None).unwrap();
-        assert_eq!(fallback, AppConfig::default());
-
         let missing = Path::new("/tmp/borrow_mon_definitely_missing_987654.toml");
+        let fallback = AppConfig::load_with_default_and_env(None, missing, |_| None).unwrap();
+        assert_eq!(fallback, AppConfig::default());
         assert!(AppConfig::load_from_path_with_env(Some(missing), |_| None).is_err());
 
         let tmp = std::env::temp_dir().join(format!("borrow_mon_test_{}.toml", std::process::id()));
         fs::write(&tmp, "poll_interval_secs = 30\nretention_days = 7\n").unwrap();
+        let default_loaded = AppConfig::load_with_default_and_env(None, &tmp, |_| None).unwrap();
+        assert_eq!(default_loaded.poll_interval_secs, 30);
         let loaded = AppConfig::load_from_path_with_env(Some(&tmp), |k| {
             (k == "BORROW_MON_LISTEN").then(|| "127.0.0.1:18080".to_string())
         })

@@ -58,6 +58,21 @@ pub fn okx_iso_timestamp(now_ms: u64) -> Result<String, String> {
     Ok(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
+pub fn url_encode_param(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+    }
+    out
+}
+
 pub fn backoff_delay_ms(consecutive_failures: u32, base_ms: u64, max_ms: u64) -> u64 {
     if max_ms == 0 || base_ms == 0 {
         return 0;
@@ -131,5 +146,10 @@ mod tests {
         assert!(build_http_client(10, Some("   ")).is_ok());
         assert!(build_http_client(10, Some("http://127.0.0.1:7890")).is_ok());
         assert!(build_http_client(10, Some("://bad-proxy")).is_err());
+        assert_eq!(url_encode_param("USDT"), "USDT");
+        assert_eq!(
+            url_encode_param("币安人生"),
+            "%E5%B8%81%E5%AE%89%E4%BA%BA%E7%94%9F"
+        );
     }
 }

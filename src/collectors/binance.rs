@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -7,7 +6,10 @@ use tokio::sync::mpsc;
 use crate::collectors::bybit_parse::{
     PriceMap, SnapCtx, collect_usdt_prices, first_str, first_val, opt_num, req_num,
 };
-use crate::collectors::{Sched, emit_pool, now_ms};
+use crate::collectors::{
+    Sched, emit_pool, emit_unconfigured, now_ms, paced_delay_ms, run_paced_futures, sleep_until,
+    spot_map_for,
+};
 use crate::config::ApiKeyCreds;
 use crate::sign;
 use crate::types::{CollectorEvent, Exchange, PoolKind, PoolSnapshot, RatePeriod};
@@ -16,6 +18,7 @@ const BINANCE_BASE: &str = "https://api.binance.com";
 const EP_TICKER: &str = "/api/v3/ticker/price";
 const EP_INV: &str = "/sapi/v1/margin/available-inventory";
 const EP_RATES: &str = "/sapi/v1/margin/crossMarginData";
+const EP_VIP_LOANABLE: &str = "/sapi/v1/loan/vip/loanable/data";
 const EP_VIP: &str = "/sapi/v1/loan/vip/fixed/market";
 const VIP_AMTS: &[&str] = &["availableAmount", "supplyAmount", "maxLimit"];
 const VIP_RATES: &[&str] = &["interestRate", "annualInterestRate"];
@@ -34,6 +37,10 @@ struct BnHttp<'a>(&'a reqwest::Client, &'a str, &'a ApiKeyCreds);
 fn json_u64(obj: &Map<String, Value>, key: &str) -> Option<u64> {
     obj.get(key)
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+}
+
+pub fn vip_fixed_delay_ms(poll_secs: u64, coin_count: usize) -> u64 {
+    paced_delay_ms(poll_secs, coin_count, 75)
 }
 
 pub fn normalize_binance_ts(raw_ts: Option<u64>, fallback_ms: u64) -> u64 {
@@ -140,6 +147,25 @@ pub fn parse_cross_margin_inventory(
     Ok(out)
 }
 
+pub fn parse_vip_loanable_coins(code: u16, body: &str) -> Result<Vec<String>, String> {
+    let val = parse_binance_json(code, body)?;
+    let arr = val
+        .get("rows")
+        .and_then(Value::as_array)
+        .ok_or("vip loanable response missing rows array")?;
+    let mut coins = BTreeSet::new();
+    for item in arr {
+        let ro = item.as_object().ok_or("vip loanable row must be object")?;
+        if let Some(c) = first_str(ro, &["loanCoin", "coin", "asset"]) {
+            coins.insert(c.to_ascii_uppercase());
+        }
+    }
+    if coins.is_empty() {
+        return Err("binance vip loanable-data returned empty coins".to_string());
+    }
+    Ok(coins.into_iter().collect())
+}
+
 pub fn parse_vip_fixed_page(code: u16, body: &str) -> Result<VipFixedPage, String> {
     let val = parse_binance_json(code, body)?;
     let obj = val.as_object().ok_or("vip fixed response must be object")?;
@@ -164,39 +190,65 @@ pub fn parse_vip_fixed_page(code: u16, body: &str) -> Result<VipFixedPage, Strin
     Ok(VipFixedPage { rows, total })
 }
 
-pub fn aggregate_vip_fixed_offers(
+pub fn aggregate_vip_coin_offers(
+    coin: &str,
     offers: &[VipOfferRow],
     spot: &PriceMap,
     ts: u64,
-) -> Result<Vec<PoolSnapshot>, String> {
-    let mut grouped: BTreeMap<String, (f64, Option<f64>)> = BTreeMap::new();
-    for VipOfferRow(asset, amt, rate) in offers {
-        let e = grouped.entry(asset.clone()).or_default();
-        e.0 += amt;
-        (!e.0.is_finite())
-            .then(|| format!("vip sum overflow for {asset}"))
-            .map_or(Ok(()), Err)?;
+) -> Result<PoolSnapshot, String> {
+    let asset = coin.trim().to_ascii_uppercase();
+    let (mut sum, mut min_rate) = (0.0_f64, None::<f64>);
+    for VipOfferRow(_, amt, rate) in offers {
+        sum += amt;
+        if !sum.is_finite() {
+            return Err(format!("vip sum overflow for {asset}"));
+        }
         if let Some(r) = *rate {
-            e.1 = Some(e.1.map_or(r, |cur| cur.min(r)));
+            min_rate = Some(min_rate.map_or(r, |cur| cur.min(r)));
         }
     }
     let ctx = SnapCtx(Exchange::Binance, PoolKind::VipFixed, spot, ts);
-    Ok(grouped
-        .into_iter()
-        .map(|(c, (a, r))| ctx.build(c, a, r.map(|v| (v, RatePeriod::Annual))))
-        .collect())
+    Ok(ctx.build(asset, sum, min_rate.map(|v| (v, RatePeriod::Annual))))
+}
+
+async fn fetch_spot_prices(client: &reqwest::Client, base: &str) -> PriceMap {
+    let Ok(r) = client.get(format!("{base}{EP_TICKER}")).send().await else {
+        return HashMap::new();
+    };
+    let (c, body) = (r.status().as_u16(), r.text().await.ok());
+    body.and_then(|b| parse_spot_prices(c, &b).ok())
+        .unwrap_or_default()
+}
+
+async fn fetch_vip_coin(
+    auth: (reqwest::Client, String, ApiKeyCreds),
+    coin: String,
+    prices: PriceMap,
+) -> Result<PoolSnapshot, String> {
+    let http = BnHttp(&auth.0, &auth.1, &auth.2);
+    let enc_coin = sign::url_encode_param(&coin);
+    let mut offers = Vec::new();
+    for p in 1..=10_usize {
+        let q = format!("loanCoin={enc_coin}&current={p}&limit=100");
+        let (c, b) = http.get(EP_VIP, &q).await?;
+        let page = parse_vip_fixed_page(c, &b)?;
+        let n = page.rows.len();
+        offers.extend(page.rows);
+        if n < 100 || page.total.is_some_and(|tot| offers.len() >= tot) {
+            break;
+        }
+    }
+    aggregate_vip_coin_offers(&coin, &offers, &prices, now_ms())
 }
 
 impl BnHttp<'_> {
     async fn get(&self, path: &str, query: &str) -> Result<(u16, String), String> {
-        let (sq, key) = (
-            build_signed_query(query, now_ms(), &self.2.api_secret)?,
-            self.2.api_key.trim(),
-        );
+        let sq = build_signed_query(query, now_ms(), &self.2.api_secret)?;
+        let url = format!("{}{path}?{sq}", self.1);
         let req = self
             .0
-            .get(format!("{}{path}?{sq}", self.1))
-            .header("X-MBX-APIKEY", key);
+            .get(url)
+            .header("X-MBX-APIKEY", self.2.api_key.trim());
         let r = req.send().await.map_err(|e| format!("GET {path}: {e}"))?;
         let c = r.status().as_u16();
         r.text()
@@ -207,65 +259,62 @@ impl BnHttp<'_> {
 
     async fn cross(&self, spot: &PriceMap) -> Result<Vec<PoolSnapshot>, String> {
         let (ic, ib) = self.get(EP_INV, "type=MARGIN").await?;
-        let rr = self.get(EP_RATES, "").await.ok();
-        let rates = rr
+        let rates = self
+            .get(EP_RATES, "")
+            .await
+            .ok()
             .and_then(|(c, b)| parse_cross_margin_rates(c, &b).ok())
             .unwrap_or_default();
         parse_cross_margin_inventory(ic, &ib, &rates, spot, now_ms())
     }
 
-    async fn vip(&self, spot: &PriceMap) -> Result<Vec<PoolSnapshot>, String> {
-        let mut offers = Vec::new();
-        for p in 1..=10_usize {
-            let (c, b) = self.get(EP_VIP, &format!("current={p}&limit=100")).await?;
-            let page = parse_vip_fixed_page(c, &b)?;
-            let n = page.rows.len();
-            offers.extend(page.rows);
-            if n < 100 || page.total.is_some_and(|tot| offers.len() >= tot) {
-                break;
-            }
-        }
-        aggregate_vip_fixed_offers(&offers, spot, now_ms())
+    async fn vip(
+        &self,
+        spot: &PriceMap,
+        poll_secs: u64,
+        tx: &mpsc::Sender<CollectorEvent>,
+    ) -> Result<Vec<PoolSnapshot>, String> {
+        let (lc, lb) = self.get(EP_VIP_LOANABLE, "").await?;
+        let coins = parse_vip_loanable_coins(lc, &lb)?;
+        let delay_ms = vip_fixed_delay_ms(poll_secs, coins.len());
+        let tasks = coins.into_iter().map(|coin| {
+            let auth = (self.0.clone(), self.1.to_string(), self.2.clone());
+            let prices = spot_map_for(&coin, spot);
+            fetch_vip_coin(auth, coin, prices)
+        });
+        run_paced_futures(delay_ms, tx, tasks, |e| e).await
     }
 }
 
-async fn run_binance_cycle(
+async fn poll_cross_once(
     http: &BnHttp<'_>,
     iv_ms: u64,
-    s: &mut [Sched; 2],
+    s: &mut Sched,
     tx: &mpsc::Sender<CollectorEvent>,
 ) -> bool {
     let t0 = now_ms();
-    if t0 < s[0].next_ms && t0 < s[1].next_ms {
+    if t0 < s.next_ms {
         return true;
     }
-    let mut spot = HashMap::new();
-    if let Ok(r) = http.0.get(format!("{}{EP_TICKER}", http.1)).send().await {
-        let (c, body) = (r.status().as_u16(), r.text().await.ok());
-        spot = body
-            .and_then(|b| parse_spot_prices(c, &b).ok())
-            .unwrap_or_default();
+    let res = http.cross(&fetch_spot_prices(http.0, http.1).await).await;
+    let target = (Exchange::Binance, PoolKind::CrossMargin);
+    emit_pool(tx, target, s, (t0, iv_ms), res).await
+}
+
+async fn poll_vip_once(
+    http: &BnHttp<'_>,
+    poll_secs: u64,
+    s: &mut Sched,
+    tx: &mpsc::Sender<CollectorEvent>,
+) -> bool {
+    let t0 = now_ms();
+    if t0 < s.next_ms {
+        return true;
     }
-    if t0 >= s[0].next_ms {
-        let (k, res) = (
-            (Exchange::Binance, PoolKind::CrossMargin),
-            http.cross(&spot).await,
-        );
-        if !emit_pool(tx, k, &mut s[0], (t0, iv_ms), res).await {
-            return false;
-        }
-    }
-    let t1 = now_ms();
-    if t1 >= s[1].next_ms {
-        let (k, res) = (
-            (Exchange::Binance, PoolKind::VipFixed),
-            http.vip(&spot).await,
-        );
-        if !emit_pool(tx, k, &mut s[1], (t1, iv_ms), res).await {
-            return false;
-        }
-    }
-    true
+    let spot = fetch_spot_prices(http.0, http.1).await;
+    let res = http.vip(&spot, poll_secs, tx).await;
+    let target = (Exchange::Binance, PoolKind::VipFixed);
+    emit_pool(tx, target, s, (t0, poll_secs.saturating_mul(1_000)), res).await
 }
 
 pub async fn run_binance_collector(
@@ -274,26 +323,28 @@ pub async fn run_binance_collector(
     poll_interval_secs: u64,
     tx: mpsc::Sender<CollectorEvent>,
 ) {
+    let pools = [PoolKind::CrossMargin, PoolKind::VipFixed];
     if !creds.is_configured() {
-        let exchange = Exchange::Binance;
-        for pool in [PoolKind::CrossMargin, PoolKind::VipFixed] {
-            if tx
-                .send(CollectorEvent::PoolUnconfigured { exchange, pool })
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
+        emit_unconfigured(&tx, Exchange::Binance, &pools).await;
         return;
     }
-    let http = BnHttp(&client, BINANCE_BASE, &creds);
-    let iv_ms = poll_interval_secs.max(1).saturating_mul(1_000);
-    let mut s = [Sched::default(); 2];
-    while !tx.is_closed() && run_binance_cycle(&http, iv_ms, &mut s, &tx).await {
-        let next = s[0].next_ms.min(s[1].next_ms);
-        tokio::time::sleep(Duration::from_millis(next.saturating_sub(now_ms()).max(50))).await;
-    }
+    let (poll_secs, http) = (
+        poll_interval_secs.max(1),
+        BnHttp(&client, BINANCE_BASE, &creds),
+    );
+    let cross_lane = async {
+        let mut s = Sched::default();
+        while !tx.is_closed() && poll_cross_once(&http, poll_secs * 1_000, &mut s, &tx).await {
+            sleep_until(s.next_ms).await;
+        }
+    };
+    let vip_lane = async {
+        let mut s = Sched::default();
+        while !tx.is_closed() && poll_vip_once(&http, poll_secs, &mut s, &tx).await {
+            sleep_until(s.next_ms).await;
+        }
+    };
+    tokio::join!(cross_lane, vip_lane);
 }
 
 #[cfg(test)]
@@ -328,6 +379,8 @@ mod tests {
         );
         assert_eq!(normalize_binance_ts(Some(0), 999), 999);
         assert_eq!(normalize_binance_ts(None, 999), 999);
+        assert_eq!(vip_fixed_delay_ms(60, 399), 105);
+        assert_eq!(vip_fixed_delay_ms(15, 399), 75);
     }
 
     #[test]
@@ -370,25 +423,34 @@ mod tests {
     }
 
     #[test]
-    fn vip_fixed_parses_aliases_and_aggregates_sum_qty_min_apr() {
+    fn vip_fixed_parses_loanable_catalog_aliases_and_aggregates_sum_qty_min_apr() {
+        let loanable = r#"{"total":2,"rows":[{"loanCoin":"btc"},{"coin":"USDT"}]}"#;
+        let coins = parse_vip_loanable_coins(200, loanable).unwrap();
+        assert_eq!(coins, vec!["BTC".to_string(), "USDT".to_string()]);
+        assert!(parse_vip_loanable_coins(200, r#"{"rows":[]}"#).is_err());
+
         let p1 = r#"{
             "rows": [
                 {"loanCoin":"BTC","availableAmount":"15.5","interestRate":"0.065"},
-                {"asset":"BTC","supplyAmount":"4.5","annualInterestRate":"0.042"},
-                {"loanCoin":"USDT","maxLimit":"1000000","interestRate":""}
+                {"asset":"BTC","supplyAmount":"4.5","annualInterestRate":"0.042"}
             ],
-            "total": 3
+            "total": 2
         }"#;
         let page = parse_vip_fixed_page(200, p1).unwrap();
-        assert_eq!(page.total, Some(3));
+        assert_eq!(page.total, Some(2));
         let prices = HashMap::from([("BTC".to_string(), 90_000.0)]);
-        let snaps = aggregate_vip_fixed_offers(&page.rows, &prices, 1_700_000_000_000).unwrap();
-        assert_eq!(snaps.len(), 2);
-        assert!((snaps[0].available - 20.0).abs() < 1e-9);
-        assert_eq!(snaps[0].apr, Some(0.042));
-        assert_eq!(snaps[0].raw_rate_period, Some(RatePeriod::Annual));
-        assert_eq!(snaps[1].usdt_value, Some(1_000_000.0));
-        assert_eq!(snaps[1].apr, None);
+        let snap =
+            aggregate_vip_coin_offers("btc", &page.rows, &prices, 1_700_000_000_000).unwrap();
+        assert_eq!(snap.asset, "BTC");
+        assert!((snap.available - 20.0).abs() < 1e-9);
+        assert_eq!(snap.apr, Some(0.042));
+        assert_eq!(snap.raw_rate_period, Some(RatePeriod::Annual));
+
+        let empty_snap =
+            aggregate_vip_coin_offers("USDT", &[], &HashMap::new(), 1_700_000_000_000).unwrap();
+        assert_eq!(empty_snap.available, 0.0);
+        assert_eq!(empty_snap.usdt_value, Some(0.0));
+        assert_eq!(empty_snap.apr, None);
     }
 
     #[test]
@@ -470,6 +532,10 @@ mod tests {
                 get(|| async { r#"[{"coin":"BTC","dailyInterest":"0.0001"}]"# }),
             )
             .route(
+                EP_VIP_LOANABLE,
+                get(|| async { r#"{"total":1,"rows":[{"loanCoin":"BTC"}]}"# }),
+            )
+            .route(
                 EP_VIP,
                 get(|| async { r#"{"code":-1003,"msg":"rate limit"}"# }),
             );
@@ -484,9 +550,10 @@ mod tests {
             api_secret: "s".to_string(),
         };
         let http = BnHttp(&client, &base, &creds);
-        let mut scheds = [Sched::default(); 2];
+        let (mut s_cross, mut s_vip) = (Sched::default(), Sched::default());
         let (tx2, mut rx2) = mpsc::channel(8);
-        assert!(run_binance_cycle(&http, 60_000, &mut scheds, &tx2).await);
+        assert!(poll_cross_once(&http, 60_000, &mut s_cross, &tx2).await);
+        assert!(poll_vip_once(&http, 60, &mut s_vip, &tx2).await);
         assert!(matches!(
             rx2.recv().await,
             Some(CollectorEvent::PoolBatch {
@@ -501,23 +568,50 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(scheds[0].fails, 0);
-        assert_eq!(scheds[1].fails, 1);
+        assert_eq!(s_cross.fails, 0);
+        assert_eq!(s_vip.fails, 1);
     }
 
     #[tokio::test]
-    async fn vip_fixed_paginates_across_multiple_100_row_pages() {
-        let app = Router::new().route(
-            EP_VIP,
-            get(|Query(q): Query<HashMap<String, String>>| async move {
-                if q.get("current").map(String::as_str) == Some("1") {
-                    let rows = vec![r#"{"loanCoin":"BTC","availableAmount":"1","interestRate":"0.06"}"#; 100];
-                    format!(r#"{{"rows":[{}],"total":102}}"#, rows.join(","))
-                } else {
-                    r#"{"rows":[{"loanCoin":"BTC","availableAmount":"2.5","interestRate":"0.035"},{"loanCoin":"BTC","availableAmount":"1.5","interestRate":"0.05"}],"total":102}"#.to_string()
-                }
-            }),
-        );
+    async fn vip_fixed_discovers_loanable_coins_and_paginates_per_coin() {
+        let app = Router::new()
+            .route(
+                EP_VIP_LOANABLE,
+                get(|| async {
+                    r#"{"total":3,"rows":[{"loanCoin":"BTC"},{"loanCoin":"SOL"},{"loanCoin":"币安人生"}]}"#
+                }),
+            )
+            .route(
+                EP_VIP,
+                get(
+                    |uri: axum::http::Uri, Query(q): Query<HashMap<String, String>>| async move {
+                        let raw_q = uri.query().unwrap_or("");
+                        let Some((payload, sig)) = raw_q.rsplit_once("&signature=") else {
+                            return r#"{"code":-1022,"msg":"missing sig"}"#.to_string();
+                        };
+                        if sign::hmac_sha256_hex("s", payload).unwrap() != sig {
+                            return r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#
+                                .to_string();
+                        }
+                        let Some(coin) = q.get("loanCoin").map(String::as_str) else {
+                            return r#"{"code":-1102,"msg":"Mandatory parameter 'loanCoin' was not sent"}"#
+                                .to_string();
+                        };
+                        if coin != "BTC" {
+                            return r#"{"rows":[],"total":0}"#.to_string();
+                        }
+                        if q.get("current").map(String::as_str) == Some("1") {
+                            let rows = vec![
+                                r#"{"coin":"BTC","availableAmount":"1","interestRate":"0.06"}"#;
+                                100
+                            ];
+                            format!(r#"{{"rows":[{}],"total":102}}"#, rows.join(","))
+                        } else {
+                            r#"{"rows":[{"coin":"BTC","availableAmount":"2.5","interestRate":"0.035"},{"coin":"BTC","availableAmount":"1.5","interestRate":"0.05"}],"total":102}"#.to_string()
+                        }
+                    },
+                ),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -529,12 +623,19 @@ mod tests {
             api_key: "k".to_string(),
             api_secret: "s".to_string(),
         };
+        let (tx, _rx) = mpsc::channel(8);
         let snaps = BnHttp(&client, &base, &creds)
-            .vip(&HashMap::new())
+            .vip(&HashMap::new(), 1, &tx)
             .await
             .unwrap();
-        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps.len(), 3);
+        assert_eq!(snaps[0].asset, "BTC");
         assert!((snaps[0].available - 104.0).abs() < 1e-9);
         assert_eq!(snaps[0].apr, Some(0.035));
+        assert_eq!(snaps[1].asset, "SOL");
+        assert_eq!(snaps[1].available, 0.0);
+        assert_eq!(snaps[1].apr, None);
+        assert_eq!(snaps[2].asset, "币安人生");
+        assert_eq!(snaps[2].available, 0.0);
     }
 }

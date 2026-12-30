@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Map, Value};
 
+use crate::collectors::paced_delay_ms;
 use crate::sign;
 use crate::types::{
     Exchange, PoolKind, PoolSnapshot, QuotaBound, RatePeriod, estimate_usdt_value,
@@ -36,7 +37,7 @@ impl BybitError {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoanableDiscovery {
-    pub flex_annual_rates: PriceMap,
+    pub flex_coins: BTreeMap<String, Option<f64>>,
     pub fixed_coins: Vec<String>,
 }
 
@@ -71,12 +72,6 @@ fn api_err(msg: impl Into<String>) -> BybitError {
 fn obj_of(val: &Value) -> BybitRes<&Map<String, Value>> {
     val.as_object()
         .ok_or_else(|| api_err("expected JSON object"))
-}
-
-fn req_coin(obj: &Map<String, Value>) -> BybitRes<String> {
-    first_str(obj, &["currency", "coin", "orderCurrency"])
-        .map(str::to_ascii_uppercase)
-        .ok_or_else(|| api_err("missing currency"))
 }
 
 pub(crate) fn first_val<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
@@ -147,7 +142,11 @@ fn accumulate_offer(acc: &mut (f64, Option<f64>), obj: &Map<String, Value>) -> B
 }
 
 pub fn spot_margin_flex_delay_ms(poll_secs: u64, coin_count: usize) -> u64 {
-    (poll_secs.saturating_mul(700) / u64::try_from(coin_count.max(1)).unwrap_or(1)).max(165)
+    paced_delay_ms(poll_secs, coin_count, 165)
+}
+
+pub fn bybit_5rps_delay_ms(poll_secs: u64, coin_count: usize) -> u64 {
+    paced_delay_ms(poll_secs, coin_count, 260)
 }
 
 pub fn build_bybit_signature(ts: u64, key: &str, sec: &str, q: &str) -> BybitRes<String> {
@@ -222,86 +221,51 @@ pub fn parse_spot_margin_data(c: u16, b: &str) -> BybitRes<BTreeMap<String, Opti
 
 pub fn parse_loanable_data(code: u16, body: &str) -> BybitRes<LoanableDiscovery> {
     let list = extract_list(code, body)?;
-    let (mut flex_annual_rates, mut fixed) = (HashMap::with_capacity(list.len()), BTreeSet::new());
+    let (mut flex_coins, mut fixed) = (BTreeMap::new(), BTreeSet::new());
     for item in &list {
         let obj = obj_of(item)?;
         if let Some(raw) = first_str(obj, &["currency", "coin"]) {
             let coin = raw.to_ascii_uppercase();
-            if let Some(r) = opt_num(obj.get("flexibleAnnualizedInterestRate")).map_err(api_err)? {
-                RatePeriod::Annual
-                    .to_apr(r)
-                    .ok_or_else(|| api_err("invalid flex rate"))?;
-                flex_annual_rates.insert(coin.clone(), r);
+            let r = opt_num(obj.get("flexibleAnnualizedInterestRate")).map_err(api_err)?;
+            if r.is_some_and(|v| RatePeriod::Annual.to_apr(v).is_none()) {
+                return Err(api_err("invalid flex rate"));
+            }
+            if as_bool(obj.get("flexibleBorrowable")) {
+                flex_coins.insert(coin.clone(), r);
             }
             if as_bool(obj.get("fixedBorrowable")) {
                 fixed.insert(coin);
             }
         }
     }
-    if flex_annual_rates.is_empty() && fixed.is_empty() {
+    if flex_coins.is_empty() && fixed.is_empty() {
         return Err(api_err("empty loanable-data catalog"));
     }
     Ok(LoanableDiscovery {
-        flex_annual_rates,
+        flex_coins,
         fixed_coins: fixed.into_iter().collect(),
     })
 }
 
-pub fn parse_crypto_loan_flex_inventory(
-    c: u16,
-    b: &str,
-    rates: &PriceMap,
-    spot: &PriceMap,
-    ts: u64,
-) -> BybitRes<Vec<PoolSnapshot>> {
-    let (list, ctx) = (
-        extract_list(c, b)?,
-        SnapCtx(Exchange::Bybit, PoolKind::CryptoLoanFlex, spot, ts),
-    );
-    let mut out = Vec::with_capacity(list.len());
-    for item in &list {
-        let obj = obj_of(item)?;
-        let coin = req_coin(obj)?;
-        let avail = req_num(first_val(obj, FLEX_QTY_KEYS)).map_err(api_err)?;
-        let row_r = opt_num(first_val(obj, FLEX_RATE_KEYS)).map_err(api_err)?;
-        let rate = rates
-            .get(&coin)
-            .copied()
-            .or(row_r)
-            .map(|r| (r, RatePeriod::Annual));
-        out.push(ctx.build(coin, avail, rate));
+pub fn parse_loan_flex_inventory(code: u16, body: &str) -> BybitRes<(f64, Option<f64>)> {
+    let res = extract_bybit_result(code, body)?;
+    let target = res
+        .get("list")
+        .and_then(|v| v.as_array()?.first())
+        .unwrap_or(&res);
+    let obj = obj_of(target)?;
+    let avail = req_num(first_val(obj, FLEX_QTY_KEYS)).map_err(api_err)?;
+    let row_r = opt_num(first_val(obj, FLEX_RATE_KEYS)).map_err(api_err)?;
+    if row_r.is_some_and(|r| RatePeriod::Annual.to_apr(r).is_none()) {
+        return Err(api_err("invalid flex rate"));
     }
-    if out.is_empty() {
-        return Err(api_err("empty crypto-loan-flexible inventory"));
-    }
-    out.sort_by(|x, y| x.asset.cmp(&y.asset));
-    Ok(out)
-}
-
-pub fn parse_fixed_inventory_batch(
-    c: u16,
-    b: &str,
-    pool: PoolKind,
-    spot: &PriceMap,
-    ts: u64,
-) -> BybitRes<Vec<PoolSnapshot>> {
-    let list = extract_list(c, b)?;
-    let ctx = SnapCtx(Exchange::Bybit, pool, spot, ts);
-    let mut grouped: BTreeMap<String, (f64, Option<f64>)> = BTreeMap::new();
-    for item in &list {
-        let obj = obj_of(item)?;
-        accumulate_offer(grouped.entry(req_coin(obj)?).or_default(), obj)?;
-    }
-    Ok(grouped
-        .into_iter()
-        .map(|(k, (a, r))| ctx.build(k, a, r.map(|v| (v, RatePeriod::Annual))))
-        .collect())
+    Ok((avail, row_r))
 }
 
 pub fn parse_borrow_order_quote(
     c: u16,
     b: &str,
-    coin: &str,
+    target: (PoolKind, &str),
     spot: &PriceMap,
     ts: u64,
 ) -> BybitRes<PoolSnapshot> {
@@ -315,8 +279,8 @@ pub fn parse_borrow_order_quote(
     for item in list {
         accumulate_offer(&mut acc, obj_of(item)?)?;
     }
-    let ctx = SnapCtx(Exchange::Bybit, PoolKind::CryptoLoanFixed, spot, ts);
-    let name = coin.trim().to_ascii_uppercase();
+    let ctx = SnapCtx(Exchange::Bybit, target.0, spot, ts);
+    let name = target.1.trim().to_ascii_uppercase();
     Ok(ctx.build(name, acc.0, acc.1.map(|r| (r, RatePeriod::Annual))))
 }
 
@@ -335,12 +299,15 @@ mod tests {
 
     #[test]
     fn signature_and_pacing_formula_match_spec() {
-        let sig = build_bybit_signature(1_700_000_000_000, " keyA ", " secB ", "coin=BTC").unwrap();
-        let expected = sign::hmac_sha256_hex("secB", "1700000000000keyA10000coin=BTC").unwrap();
+        let sig =
+            build_bybit_signature(1_700_000_000_000, " keyA ", " secB ", "currency=BTC").unwrap();
+        let expected = sign::hmac_sha256_hex("secB", "1700000000000keyA10000currency=BTC").unwrap();
         assert_eq!(sig, expected);
         assert_eq!(spot_margin_flex_delay_ms(60, 200), 210);
         assert_eq!(spot_margin_flex_delay_ms(60, 350), 165);
         assert_eq!(spot_margin_flex_delay_ms(15, 100), 165);
+        assert_eq!(bybit_5rps_delay_ms(60, 100), 420);
+        assert_eq!(bybit_5rps_delay_ms(60, 227), 260);
     }
 
     #[test]
@@ -377,60 +344,62 @@ mod tests {
             disc.fixed_coins,
             vec!["ETH".to_string(), "USDT".to_string()]
         );
-        assert_eq!(disc.flex_annual_rates.get("USDT"), Some(&0.068));
+        assert_eq!(disc.flex_coins.len(), 2);
+        assert_eq!(disc.flex_coins.get("USDT"), Some(&Some(0.068)));
+        assert_eq!(disc.flex_coins.get("BTC"), Some(&None));
 
-        let flex_inv_json = r#"{"retCode":0,"retMsg":"OK","result":{"list":[
-            {"currency":"USDT","availableInventory":"2500000.5"},
-            {"currency":"BTC","availableInventory":"14.25"}
-        ]}}"#;
-        let prices = HashMap::from([("BTC".to_string(), 90_000.0)]);
-        let snaps = parse_crypto_loan_flex_inventory(
-            200,
-            flex_inv_json,
-            &disc.flex_annual_rates,
-            &prices,
-            1_700_000_000_000,
-        )
-        .unwrap();
-        assert_eq!(snaps.len(), 2);
-        assert_eq!(snaps[0].apr, None);
-        assert_eq!(snaps[1].apr, Some(0.068));
-        assert_eq!(snaps[1].usdt_value, Some(2_500_000.5));
+        let usdt_inv = r#"{"retCode":0,"retMsg":"ok","result":{"currency":"USDT","availableInventory":"2500000.5","updateTime":1700000000000}}"#;
+        let (avail, row_r) = parse_loan_flex_inventory(200, usdt_inv).unwrap();
+        assert_eq!(avail, 2_500_000.5);
+        assert_eq!(row_r, None);
+        let rate = disc.flex_coins["USDT"].or(row_r);
+        let ctx = SnapCtx(
+            Exchange::Bybit,
+            PoolKind::CryptoLoanFlex,
+            &HashMap::new(),
+            1,
+        );
+        let snap = ctx.build(
+            "USDT".to_string(),
+            avail,
+            rate.map(|r| (r, RatePeriod::Annual)),
+        );
+        assert_eq!(snap.apr, Some(0.068));
+        assert_eq!(snap.usdt_value, Some(2_500_000.5));
     }
 
     #[test]
-    fn fixed_orderbooks_aggregate_sum_qty_and_min_apr_including_empty_quote_list() {
-        let fixed_batch = r#"{"retCode":0,"retMsg":"OK","result":{"list":[
-            {"currency":"ETH","availableInventory":"120.5","annualRate":"0.052"},
-            {"currency":"ETH","availableInventory":"79.5","annualRate":"0.039"},
-            {"coin":"BTC","availableInventory":"5.0","annualRate":""}
-        ]}}"#;
-        let prices = HashMap::from([("ETH".to_string(), 3_000.0), ("BTC".to_string(), 90_000.0)]);
-        let snaps =
-            parse_fixed_inventory_batch(200, fixed_batch, PoolKind::SpotMarginFixed, &prices, 100)
-                .unwrap();
-        assert_eq!(snaps.len(), 2);
-        assert_eq!(snaps[0].apr, None);
-        assert!((snaps[1].available - 200.0).abs() < 1e-9);
-        assert_eq!(snaps[1].apr, Some(0.039));
-
+    fn fixed_orderbook_quotes_aggregate_sum_qty_and_min_apr_for_both_pools() {
+        let prices = HashMap::from([("ETH".to_string(), 3_000.0)]);
         let quote_multi = r#"{"retCode":0,"retMsg":"OK","result":{"list":[
-            {"qty":"40","annualRate":"0.061"},
-            {"qty":"60","annualRate":"0.048"}
+            {"orderCurrency":"ETH","term":14,"qty":"40","annualRate":"0.061"},
+            {"orderCurrency":"ETH","term":7,"qty":"60","annualRate":"0.048"}
         ]}}"#;
-        let q_snap = parse_borrow_order_quote(200, quote_multi, "ETH", &prices, 100).unwrap();
-        assert!((q_snap.available - 100.0).abs() < 1e-9);
-        assert_eq!(q_snap.apr, Some(0.048));
+        for pool in [PoolKind::SpotMarginFixed, PoolKind::CryptoLoanFixed] {
+            let q_snap =
+                parse_borrow_order_quote(200, quote_multi, (pool, "ETH"), &prices, 100).unwrap();
+            assert_eq!(q_snap.pool, pool);
+            assert!((q_snap.available - 100.0).abs() < 1e-9);
+            assert_eq!(q_snap.apr, Some(0.048));
+            assert_eq!(q_snap.usdt_value, Some(300_000.0));
+        }
 
         let quote_empty = r#"{"retCode":0,"retMsg":"OK","result":{"list":[]}}"#;
-        let empty_snap = parse_borrow_order_quote(200, quote_empty, "ETH", &prices, 100).unwrap();
+        let empty_snap = parse_borrow_order_quote(
+            200,
+            quote_empty,
+            (PoolKind::CryptoLoanFixed, "ETH"),
+            &prices,
+            100,
+        )
+        .unwrap();
         assert_eq!(empty_snap.available, 0.0);
         assert_eq!(empty_snap.apr, None);
     }
 
     #[test]
     fn spot_margin_flex_and_error_classification_reject_dirty_inputs() {
-        let ok_flex = r#"{"retCode":0,"retMsg":"OK","result":{"coin":"BTC","flexibleAvailableInventory":"33.5"}}"#;
+        let ok_flex = r#"{"retCode":0,"retMsg":"OK","result":{"currency":"BTC","availableInventory":"33.5"}}"#;
         let amt = parse_spot_margin_flex_amount(200, ok_flex).unwrap();
         let prices = HashMap::from([("BTC".to_string(), 90_000.0)]);
         let ctx = SnapCtx(Exchange::Bybit, PoolKind::SpotMarginFlex, &prices, 500);
@@ -458,9 +427,10 @@ mod tests {
 
         for bad in ["-5", "NaN", "inf", ""] {
             let dirty = format!(
-                r#"{{"retCode":0,"retMsg":"OK","result":{{"flexibleAvailableInventory":"{bad}"}}}}"#
+                r#"{{"retCode":0,"retMsg":"OK","result":{{"availableInventory":"{bad}"}}}}"#
             );
             assert!(parse_spot_margin_flex_amount(200, &dirty).is_err());
+            assert!(parse_loan_flex_inventory(200, &dirty).is_err());
         }
 
         let empty_list = r#"{"retCode":0,"retMsg":"OK","result":{"list":[]}}"#;
@@ -469,9 +439,5 @@ mod tests {
         assert!(parse_spot_margin_data(200, empty_vip).is_err());
         assert!(parse_spot_margin_data(200, none_borrowable).is_err());
         assert!(parse_loanable_data(200, empty_list).is_err());
-        assert!(
-            parse_crypto_loan_flex_inventory(200, empty_list, &HashMap::new(), &HashMap::new(), 1)
-                .is_err()
-        );
     }
 }

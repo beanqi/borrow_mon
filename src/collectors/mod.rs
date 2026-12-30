@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,41 @@ pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub(crate) fn paced_delay_ms(poll_secs: u64, coin_count: usize, floor_ms: u64) -> u64 {
+    (poll_secs.saturating_mul(700) / u64::try_from(coin_count.max(1)).unwrap_or(1)).max(floor_ms)
+}
+
+pub(crate) fn spot_map_for(coin: &str, spot: &HashMap<String, f64>) -> HashMap<String, f64> {
+    let key = coin.trim().to_ascii_uppercase();
+    spot.get(&key)
+        .copied()
+        .map(|p| HashMap::from([(key, p)]))
+        .unwrap_or_default()
+}
+
+pub(crate) async fn sleep_until(next_ms: u64) {
+    tokio::time::sleep(Duration::from_millis(
+        next_ms.saturating_sub(now_ms()).max(50),
+    ))
+    .await;
+}
+
+pub(crate) async fn emit_unconfigured(
+    tx: &mpsc::Sender<CollectorEvent>,
+    exchange: Exchange,
+    pools: &[PoolKind],
+) {
+    for &pool in pools {
+        if tx
+            .send(CollectorEvent::PoolUnconfigured { exchange, pool })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
 }
 
 pub(crate) async fn emit_pool(
