@@ -1,0 +1,47 @@
+# borrow_mon configuration example
+# Copy to `config.toml` or override via environment variables.
+# Running without `config.toml` starts with these defaults and unconfigured pools disabled.
+
+# HTTP dashboard & REST API bind address (env: BORROW_MON_LISTEN)
+listen_addr = "0.0.0.0:8080"
+
+# SQLite time-series database path (env: BORROW_MON_DB_PATH)
+db_path = "data/borrow_mon.db"
+
+# Polling cadence in seconds (minimum: 15)
+poll_interval_secs = 60
+
+# Mark a pool stale if no fresh snapshot arrives within this window (seconds)
+stale_timeout_secs = 180
+
+# Historical snapshot retention window in days (range: 1..=365)
+retention_days = 30
+
+# Optional HTTP/SOCKS5 outbound proxy for CEX REST collectors (env: BORROW_MON_PROXY)
+# proxy_url = "http://127.0.0.1:7890"
+
+[binance]
+# Read-only API key for Binance Cross Margin & VIP Loan endpoints
+# Env overrides: BINANCE_API_KEY, BINANCE_API_SECRET
+api_key = ""
+api_secret = ""
+
+[bybit]
+# Read-only API key for Bybit Spot Margin & Crypto Loan endpoints
+# Env overrides: BYBIT_API_KEY, BYBIT_API_SECRET
+api_key = ""
+api_secret = ""
+
+[kucoin]
+# Read-only v2 API key for KuCoin Margin Lending endpoints
+# Env overrides: KUCOIN_API_KEY, KUCOIN_API_SECRET, KUCOIN_API_PASSPHRASE
+api_key = ""
+api_secret = ""
+passphrase = ""
+
+[okx]
+# Read-only API key for OKX Market Loan & VIP Loan endpoints
+# Env overrides: OKX_API_KEY, OKX_API_SECRET, OKX_API_PASSPHRASE
+api_key = ""
+api_secret = ""
+passphrase = ""
