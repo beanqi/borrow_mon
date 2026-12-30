@@ -290,7 +290,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
         let db_path = tmp_dir.join("pipeline.db");
         let now_ms = unix_now_ms();
-        let seed_ts = now_ms.saturating_sub(20 * 60_000);
+        let seed_ts = now_ms.saturating_sub(16 * 60_000);
         let seed_snap = make_usdt_snap(1_000_000.0, None, seed_ts);
         {
             let mut conn = storage::init_db(&db_path).unwrap();

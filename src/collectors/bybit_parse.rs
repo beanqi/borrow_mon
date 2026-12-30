@@ -196,9 +196,7 @@ pub fn parse_spot_margin_data(c: u16, b: &str) -> BybitRes<BTreeMap<String, Opti
         .get("vipCoinList")
         .and_then(Value::as_array)
         .ok_or_else(|| api_err("no vipCoinList"))?;
-    let Some(first) = vip.first() else {
-        return Ok(BTreeMap::new());
-    };
+    let first = vip.first().ok_or_else(|| api_err("empty vipCoinList"))?;
     let list = first
         .get("list")
         .and_then(Value::as_array)
@@ -215,6 +213,9 @@ pub fn parse_spot_margin_data(c: u16, b: &str) -> BybitRes<BTreeMap<String, Opti
             }
             out.insert(coin.to_ascii_uppercase(), h);
         }
+    }
+    if out.is_empty() {
+        return Err(api_err("empty spot-margin catalog"));
     }
     Ok(out)
 }
@@ -236,6 +237,9 @@ pub fn parse_loanable_data(code: u16, body: &str) -> BybitRes<LoanableDiscovery>
                 fixed.insert(coin);
             }
         }
+    }
+    if flex_annual_rates.is_empty() && fixed.is_empty() {
+        return Err(api_err("empty loanable-data catalog"));
     }
     Ok(LoanableDiscovery {
         flex_annual_rates,
@@ -266,6 +270,9 @@ pub fn parse_crypto_loan_flex_inventory(
             .or(row_r)
             .map(|r| (r, RatePeriod::Annual));
         out.push(ctx.build(coin, avail, rate));
+    }
+    if out.is_empty() {
+        return Err(api_err("empty crypto-loan-flexible inventory"));
     }
     out.sort_by(|x, y| x.asset.cmp(&y.asset));
     Ok(out)
@@ -455,5 +462,16 @@ mod tests {
             );
             assert!(parse_spot_margin_flex_amount(200, &dirty).is_err());
         }
+
+        let empty_list = r#"{"retCode":0,"retMsg":"OK","result":{"list":[]}}"#;
+        let empty_vip = r#"{"retCode":0,"retMsg":"OK","result":{"vipCoinList":[]}}"#;
+        let none_borrowable = r#"{"retCode":0,"retMsg":"OK","result":{"vipCoinList":[{"list":[{"currency":"LUNA","borrowable":false}]}]}}"#;
+        assert!(parse_spot_margin_data(200, empty_vip).is_err());
+        assert!(parse_spot_margin_data(200, none_borrowable).is_err());
+        assert!(parse_loanable_data(200, empty_list).is_err());
+        assert!(
+            parse_crypto_loan_flex_inventory(200, empty_list, &HashMap::new(), &HashMap::new(), 1)
+                .is_err()
+        );
     }
 }

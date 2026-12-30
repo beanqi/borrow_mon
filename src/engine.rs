@@ -82,6 +82,11 @@ impl Engine {
             };
             self.upsert_series_point(snap, ts_ms, status, now_ms);
         }
+        self.series.retain(|(ex, pool, _), s| {
+            pool_max_ts
+                .get(&(*ex, *pool))
+                .is_some_and(|&max_ts| s.updated_ts_ms == max_ts)
+        });
         for ((ex, pool), max_ts) in pool_max_ts {
             let count = self
                 .series
@@ -152,10 +157,11 @@ impl Engine {
             .iter()
             .filter_map(|k| self.collectors.get(k).cloned())
             .collect();
+        let timeout_ms = self.stale_timeout_ms;
         let rows: Vec<PoolRowView> = self
             .series
             .values()
-            .map(|s| build_row_view(s, now_ms))
+            .map(|s| build_row_view(s, now_ms, timeout_ms))
             .collect();
         let anomalies = build_anomaly_board(&rows);
         DashboardView {
@@ -222,30 +228,24 @@ impl Engine {
         }
     }
 
-    fn upsert_series_point(
-        &mut self,
-        snap: PoolSnapshot,
-        point_ts_ms: u64,
-        status: PoolStatus,
-        now_ms: u64,
-    ) {
+    fn upsert_series_point(&mut self, snap: PoolSnapshot, ts: u64, status: PoolStatus, now: u64) {
         let anchor = TimeAnchor {
-            ts_ms: point_ts_ms,
+            ts_ms: ts,
             available: snap.available,
             quota_bound: snap.quota_bound,
             apr: snap.apr,
         };
-        let key = (snap.exchange, snap.pool, snap.asset.clone());
-        let entry = self.series.entry(key).or_insert_with(|| SeriesState {
-            latest: snap.clone(),
-            status,
-            updated_ts_ms: point_ts_ms,
-            anchors: VecDeque::new(),
-        });
-        entry.latest = snap;
-        entry.status = status;
-        entry.updated_ts_ms = point_ts_ms;
-        push_anchor(&mut entry.anchors, anchor, now_ms);
+        let entry = self
+            .series
+            .entry((snap.exchange, snap.pool, snap.asset.clone()))
+            .or_insert_with(|| SeriesState {
+                latest: snap.clone(),
+                status,
+                updated_ts_ms: ts,
+                anchors: VecDeque::new(),
+            });
+        (entry.latest, entry.status, entry.updated_ts_ms) = (snap, status, ts);
+        push_anchor(&mut entry.anchors, anchor, now);
     }
 }
 
@@ -271,10 +271,10 @@ fn row_status_for(snap: &PoolSnapshot) -> PoolStatus {
     }
 }
 
-fn build_row_view(series: &SeriesState, now_ms: u64) -> PoolRowView {
-    let c = &series.latest;
+fn build_row_view(series: &SeriesState, now_ms: u64, timeout_ms: u64) -> PoolRowView {
+    let (c, ts) = (&series.latest, series.updated_ts_ms);
     let [delta_15m, delta_1h, delta_24h] =
-        compute_all_window_deltas(c, &series.anchors, series.updated_ts_ms, now_ms);
+        compute_all_window_deltas(c, &series.anchors, ts, now_ms, timeout_ms);
     PoolRowView {
         exchange: c.exchange,
         pool: c.pool,
@@ -602,5 +602,49 @@ mod tests {
         let view = dash_rx.borrow().clone();
         assert_eq!(view.rows.len(), 1);
         assert_eq!(view.rows[0].asset, "USDT");
+    }
+
+    #[test]
+    fn seed_history_prunes_disappeared_coins_and_stale_gap_avoids_false_15m_signals() {
+        let t_now = 50 * 3_600_000_u64;
+        let t_old = t_now - 10 * 3_600_000;
+        let t_rec = t_now - 60_000;
+        let (okx, mp) = (Exchange::Okx, PoolKind::MarketLoan);
+
+        let rows = vec![
+            (
+                t_old,
+                make_snap(okx, mp, "BTC", 1000.0, QuotaBound::LowerBound),
+            ),
+            (
+                t_old,
+                make_snap(okx, mp, "DELISTED", 500.0, QuotaBound::Exact),
+            ),
+            (t_rec, make_snap(okx, mp, "BTC", 850.0, QuotaBound::Exact)),
+            (t_now, make_snap(okx, mp, "BTC", 850.0, QuotaBound::Exact)),
+        ];
+
+        let mut seeded = Engine::new(180_000);
+        seeded.seed_history(&rows, t_now);
+        let dash = seeded.build_dashboard(t_now);
+
+        assert_eq!(dash.rows.len(), 1);
+        assert_eq!(dash.rows[0].asset, "BTC");
+        assert_eq!(dash.rows[0].status, PoolStatus::Healthy);
+        let col = dash
+            .collectors
+            .iter()
+            .find(|c| (c.exchange, c.pool) == (okx, mp))
+            .unwrap();
+        assert_eq!(col.state, CollectorState::Healthy);
+        assert_eq!(col.asset_count, 1);
+
+        assert!(dash.anomalies.w15m.signals.is_empty());
+        assert!(dash.anomalies.w1h.signals.is_empty());
+        assert_eq!(dash.anomalies.w24h.signals.len(), 1);
+        assert_eq!(
+            dash.anomalies.w24h.signals[0].signal_kind,
+            SignalKind::OkxBrokeBound
+        );
     }
 }

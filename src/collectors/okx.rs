@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use crate::collectors::{Sched, emit_pool, now_ms};
 use crate::config::PassphraseCreds;
 use crate::sign;
 use crate::types::{
@@ -21,8 +22,6 @@ const OKX_POOLS: [(PoolKind, &str); 2] = [
     (PoolKind::VipLoan, "/api/v5/account/interest-limits?type=1"),
 ];
 const INTER_POOL_DELAY_MS: u64 = 500;
-const BACKOFF_BASE_MS: u64 = 2_000;
-const BACKOFF_MAX_MS: u64 = 120_000;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -62,12 +61,6 @@ struct OkxDataItem {
     records: Option<Vec<OkxInterestRecord>>,
     #[serde(flatten)]
     flat: OkxInterestRecord,
-}
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn ensure_okx_ok(raw_json: &str, endpoint: &str) -> Result<serde_json::Value, String> {
@@ -199,6 +192,9 @@ pub fn parse_okx_interest_limits(
             }
         }
     }
+    if snapshots.is_empty() {
+        return Err("okx interest-limits returned empty coin catalog".to_string());
+    }
     Ok(snapshots)
 }
 
@@ -230,57 +226,48 @@ async fn fetch_okx_pool(
     base_url: &str,
     target: (PoolKind, &str),
     prices: &HashMap<String, f64>,
-) -> Result<(u64, Vec<PoolSnapshot>), String> {
+) -> Result<Vec<PoolSnapshot>, String> {
     let (pool, request_path) = target;
-    let now_ms = unix_now_ms();
-    let hdrs = build_okx_headers(creds, request_path, now_ms)?;
+    let ts_ms = now_ms();
+    let hdrs = build_okx_headers(creds, request_path, ts_ms)?;
     let body = get_text(client, &format!("{base_url}{request_path}"), Some(&hdrs)).await?;
-    let snapshots = parse_okx_interest_limits(&body, pool, prices, now_ms)?;
-    Ok((now_ms, snapshots))
+    parse_okx_interest_limits(&body, pool, prices, ts_ms)
 }
 
 async fn poll_okx_round(
     client: &reqwest::Client,
     creds: &PassphraseCreds,
     base_url: &str,
-    tx: &mpsc::Sender<CollectorEvent>,
-) -> Result<bool, ()> {
+    iv_ms: u64,
+    state: (&mut [Sched; 2], &mpsc::Sender<CollectorEvent>),
+) -> bool {
+    let (s, tx) = state;
+    let t0 = now_ms();
+    if t0 < s[0].next_ms && t0 < s[1].next_ms {
+        return true;
+    }
     let prices = get_text(client, &format!("{base_url}{OKX_TICKERS_PATH}"), None)
         .await
         .and_then(|b| parse_okx_tickers(&b))
         .unwrap_or_default();
-    let mut successes = 0_usize;
-    let mut rate_limited = false;
+    let mut ran_prev = false;
 
     for (idx, &target) in OKX_POOLS.iter().enumerate() {
-        if idx > 0 {
+        if now_ms() < s[idx].next_ms {
+            continue;
+        }
+        if ran_prev {
             tokio::time::sleep(Duration::from_millis(INTER_POOL_DELAY_MS)).await;
         }
-        let event = match fetch_okx_pool(client, creds, base_url, target, &prices).await {
-            Ok((fetched_at_ms, snapshots)) => {
-                successes += 1;
-                CollectorEvent::PoolBatch {
-                    exchange: Exchange::Okx,
-                    pool: target.0,
-                    fetched_at_ms,
-                    snapshots,
-                }
-            }
-            Err(message) => {
-                rate_limited |= message.contains("HTTP 429") || message.contains("code 50011");
-                CollectorEvent::PoolError {
-                    exchange: Exchange::Okx,
-                    pool: target.0,
-                    failed_at_ms: unix_now_ms(),
-                    message,
-                }
-            }
-        };
-        if tx.send(event).await.is_err() {
-            return Err(());
+        ran_prev = true;
+        let t_start = now_ms();
+        let res = fetch_okx_pool(client, creds, base_url, target, &prices).await;
+        let key = (Exchange::Okx, target.0);
+        if !emit_pool(tx, key, &mut s[idx], (t_start, iv_ms), res).await {
+            return false;
         }
     }
-    Ok(successes == 0 || rate_limited)
+    true
 }
 
 pub async fn run_okx_collector(
@@ -301,21 +288,14 @@ pub async fn run_okx_collector(
         }
         return;
     }
-    let base_sleep_ms = poll_interval_secs.max(1).saturating_mul(1_000);
-    let mut failures: u32 = 0;
+    let iv_ms = poll_interval_secs.max(1).saturating_mul(1_000);
+    let mut s = [Sched::default(); 2];
 
-    loop {
-        let Ok(should_backoff) = poll_okx_round(&client, &creds, OKX_BASE_URL, &tx).await else {
-            return;
-        };
-        let sleep_ms = if should_backoff {
-            failures = failures.saturating_add(1);
-            sign::backoff_delay_ms(failures, BACKOFF_BASE_MS, BACKOFF_MAX_MS)
-        } else {
-            failures = 0;
-            base_sleep_ms
-        };
-        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+    while !tx.is_closed()
+        && poll_okx_round(&client, &creds, OKX_BASE_URL, iv_ms, (&mut s, &tx)).await
+    {
+        let next = s[0].next_ms.min(s[1].next_ms);
+        tokio::time::sleep(Duration::from_millis(next.saturating_sub(now_ms()).max(50))).await;
     }
 }
 
@@ -440,6 +420,15 @@ mod tests {
         assert!(parse_okx_tickers(rate_err).unwrap_err().contains("50011"));
         assert!(
             parse_okx_interest_limits(
+                r#"{"code":"0","data":[]}"#,
+                PoolKind::MarketLoan,
+                &HashMap::new(),
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            parse_okx_interest_limits(
                 r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001"}]}]}"#,
                 PoolKind::MarketLoan,
                 &HashMap::new(),
@@ -491,8 +480,11 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn configured_okx_polls_both_pools_and_flags_rate_limit_backoff() {
+    async fn spawn_isolated_okx_mock(
+        mh: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        vh: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use std::sync::atomic::Ordering;
         let app = Router::new()
             .route(
                 "/api/v5/market/tickers",
@@ -501,14 +493,21 @@ mod tests {
             .route(
                 "/api/v5/account/interest-limits",
                 get(
-                    |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
-                        assert!(headers.contains_key("OK-ACCESS-SIGN"));
-                        match params.get("type").map(String::as_str) {
-                            Some("2") => {
-                                r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","platRemainingQuota":">1000"}]}]}"#
+                    move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
+                        let (mh, vh) = (mh.clone(), vh.clone());
+                        async move {
+                            assert!(headers.contains_key("OK-ACCESS-SIGN"));
+                            match params.get("type").map(String::as_str) {
+                                Some("2") => {
+                                    mh.fetch_add(1, Ordering::Relaxed);
+                                    r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","platRemainingQuota":">1000"}]}]}"#
+                                }
+                                Some("1") => {
+                                    vh.fetch_add(1, Ordering::Relaxed);
+                                    r#"{"code":"50000","msg":"vip transient error"}"#
+                                }
+                                _ => r#"{"code":"50000","msg":"bad type"}"#,
                             }
-                            Some("1") => r#"{"code":"50011","msg":"Requests too frequent"}"#,
-                            _ => r#"{"code":"50000","msg":"bad type"}"#,
                         }
                     },
                 ),
@@ -518,6 +517,17 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        base_url
+    }
+
+    #[tokio::test]
+    async fn configured_okx_isolates_per_pool_backoff_without_hammering_or_starving_sibling() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let market_hits = Arc::new(AtomicUsize::new(0));
+        let vip_hits = Arc::new(AtomicUsize::new(0));
+        let base_url = spawn_isolated_okx_mock(market_hits.clone(), vip_hits.clone()).await;
 
         let client = sign::build_http_client(5, None).unwrap();
         let creds = PassphraseCreds {
@@ -525,29 +535,40 @@ mod tests {
             api_secret: "s".to_string(),
             passphrase: "p".to_string(),
         };
-        let (tx, mut rx) = mpsc::channel(8);
-        let should_backoff = poll_okx_round(&client, &creds, &base_url, &tx)
-            .await
-            .unwrap();
-        assert!(should_backoff);
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut scheds = [Sched::default(); 2];
+        let t0 = now_ms();
+        assert!(poll_okx_round(&client, &creds, &base_url, 60_000, (&mut scheds, &tx)).await);
 
-        let ev1 = rx.recv().await.unwrap();
-        let ev2 = rx.recv().await.unwrap();
         assert!(matches!(
-            ev1,
+            rx.recv().await.unwrap(),
             CollectorEvent::PoolBatch {
-                exchange: Exchange::Okx,
                 pool: PoolKind::MarketLoan,
                 ..
             }
         ));
         assert!(matches!(
-            ev2,
+            rx.recv().await.unwrap(),
             CollectorEvent::PoolError {
-                exchange: Exchange::Okx,
                 pool: PoolKind::VipLoan,
                 ..
             }
         ));
+        assert_eq!(scheds[0].fails, 0);
+        assert!(scheds[0].next_ms >= t0 + 60_000);
+        assert_eq!(scheds[1].fails, 1);
+        assert!(scheds[1].next_ms < t0 + 10_000);
+
+        scheds[1].next_ms = 0;
+        assert!(poll_okx_round(&client, &creds, &base_url, 60_000, (&mut scheds, &tx)).await);
+        assert_eq!(market_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(vip_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(scheds[1].fails, 2);
+
+        scheds[0].next_ms = 0;
+        scheds[1].next_ms = u64::MAX;
+        assert!(poll_okx_round(&client, &creds, &base_url, 60_000, (&mut scheds, &tx)).await);
+        assert_eq!(market_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(vip_hits.load(Ordering::Relaxed), 2);
     }
 }

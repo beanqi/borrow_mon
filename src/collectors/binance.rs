@@ -4,10 +4,10 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
-use crate::collectors::bybit::{Sched, emit_pool, now_ms};
 use crate::collectors::bybit_parse::{
     PriceMap, SnapCtx, collect_usdt_prices, first_str, first_val, opt_num, req_num,
 };
+use crate::collectors::{Sched, emit_pool, now_ms};
 use crate::config::ApiKeyCreds;
 use crate::sign;
 use crate::types::{CollectorEvent, Exchange, PoolKind, PoolSnapshot, RatePeriod};
@@ -133,6 +133,9 @@ pub fn parse_cross_margin_inventory(
             out.push(ctx.build(asset, req_num(Some(ra))?, rate));
         }
     }
+    if out.is_empty() {
+        return Err("binance available-inventory returned empty assets".to_string());
+    }
     out.sort_by(|x, y| x.asset.cmp(&y.asset));
     Ok(out)
 }
@@ -252,12 +255,13 @@ async fn run_binance_cycle(
             return false;
         }
     }
-    if t0 >= s[1].next_ms {
+    let t1 = now_ms();
+    if t1 >= s[1].next_ms {
         let (k, res) = (
             (Exchange::Binance, PoolKind::VipFixed),
             http.vip(&spot).await,
         );
-        if !emit_pool(tx, k, &mut s[1], (t0, iv_ms), res).await {
+        if !emit_pool(tx, k, &mut s[1], (t1, iv_ms), res).await {
             return false;
         }
     }
@@ -410,6 +414,15 @@ mod tests {
             let inv = format!(r#"{{"assets":{{"BTC":"{bad_amt}"}},"updateTime":1700000000}}"#);
             assert!(
                 parse_cross_margin_inventory(200, &inv, &HashMap::new(), &HashMap::new(), 1)
+                    .is_err()
+            );
+        }
+        for empty_inv in [
+            r#"{"assets":{},"updateTime":1700000000}"#,
+            r#"{"assets":{"BTC":"  "},"updateTime":1700000000}"#,
+        ] {
+            assert!(
+                parse_cross_margin_inventory(200, empty_inv, &HashMap::new(), &HashMap::new(), 1)
                     .is_err()
             );
         }

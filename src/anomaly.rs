@@ -39,37 +39,52 @@ pub(crate) fn push_anchor(anchors: &mut VecDeque<TimeAnchor>, anchor: TimeAnchor
     }
 }
 
+#[derive(Clone, Copy)]
+struct DeltaClock {
+    updated_ts_ms: u64,
+    now_ms: u64,
+    stale_timeout_ms: u64,
+}
+
 pub(crate) fn compute_all_window_deltas(
     curr: &PoolSnapshot,
     anchors: &VecDeque<TimeAnchor>,
     updated_ts_ms: u64,
     now_ms: u64,
+    stale_timeout_ms: u64,
 ) -> [Option<WindowDelta>; 3] {
+    let clock = DeltaClock {
+        updated_ts_ms,
+        now_ms,
+        stale_timeout_ms,
+    };
     [
-        window_delta(curr, anchors, updated_ts_ms, now_ms, WINDOW_15M_MS),
-        window_delta(curr, anchors, updated_ts_ms, now_ms, WINDOW_1H_MS),
-        window_delta(curr, anchors, updated_ts_ms, now_ms, WINDOW_24H_MS),
+        window_delta(curr, anchors, clock, WINDOW_15M_MS),
+        window_delta(curr, anchors, clock, WINDOW_1H_MS),
+        window_delta(curr, anchors, clock, WINDOW_24H_MS),
     ]
 }
 
 fn window_delta(
     curr: &PoolSnapshot,
     anchors: &VecDeque<TimeAnchor>,
-    updated_ts_ms: u64,
-    now_ms: u64,
+    clock: DeltaClock,
     window_ms: u64,
 ) -> Option<WindowDelta> {
-    let target_ts = now_ms.saturating_sub(window_ms);
+    let target_ts = clock.now_ms.saturating_sub(window_ms);
+    let min_pre_ts = target_ts.saturating_sub(clock.stale_timeout_ms);
     let past = anchors
         .iter()
         .rev()
-        .find(|a| a.ts_ms < now_ms && a.ts_ms <= target_ts)
+        .find(|a| a.ts_ms >= min_pre_ts && a.ts_ms <= target_ts && a.ts_ms < clock.now_ms)
         .copied()
         .or_else(|| {
             anchors
-                .front()
+                .iter()
+                .find(|a| {
+                    a.ts_ms >= target_ts && a.ts_ms < clock.updated_ts_ms && a.ts_ms < clock.now_ms
+                })
                 .copied()
-                .filter(|a| a.ts_ms < updated_ts_ms && a.ts_ms < now_ms)
         })?;
     let raw_diff = curr.available - past.available;
     let abs_amount = if raw_diff.is_finite() { raw_diff } else { 0.0 };
@@ -448,5 +463,71 @@ mod tests {
         assert_eq!(board.w1h.apr_spikes[0].asset, "NEW");
         assert!(board.w1h.drops.is_empty());
         assert!(board.w1h.signals.is_empty());
+    }
+
+    #[test]
+    fn window_delta_ignores_hours_old_pre_outage_anchor_for_15m_and_1h() {
+        let stale_ms = 180_000_u64;
+        let t_pre = 2 * 3_600_000_u64;
+        let t_rec = 12 * 3_600_000_u64;
+        let t_next = t_rec + 60_000;
+
+        let mut anchors = VecDeque::new();
+        push_anchor(
+            &mut anchors,
+            TimeAnchor {
+                ts_ms: t_pre,
+                available: 1000.0,
+                quota_bound: QuotaBound::LowerBound,
+                apr: Some(0.03),
+            },
+            t_pre,
+        );
+        push_anchor(
+            &mut anchors,
+            TimeAnchor {
+                ts_ms: t_rec,
+                available: 850.0,
+                quota_bound: QuotaBound::Exact,
+                apr: Some(0.05),
+            },
+            t_rec,
+        );
+
+        let curr = PoolSnapshot {
+            exchange: Exchange::Okx,
+            pool: PoolKind::MarketLoan,
+            asset: "BTC".to_string(),
+            available: 850.0,
+            quota_bound: QuotaBound::Exact,
+            usdt_price: Some(90_000.0),
+            usdt_value: Some(76_500_000.0),
+            apr: Some(0.05),
+            raw_rate: Some(0.05 / 365.0),
+            raw_rate_period: Some(RatePeriod::Daily),
+            source_ts_ms: t_rec,
+        };
+
+        let [d15_rec, d1h_rec, d24_rec] =
+            compute_all_window_deltas(&curr, &anchors, t_rec, t_rec, stale_ms);
+        assert!(d15_rec.is_none());
+        assert!(d1h_rec.is_none());
+        assert!(d24_rec.unwrap().broke_lower_bound);
+
+        push_anchor(
+            &mut anchors,
+            TimeAnchor {
+                ts_ms: t_next,
+                available: 850.0,
+                quota_bound: QuotaBound::Exact,
+                apr: Some(0.05),
+            },
+            t_next,
+        );
+        let [d15_next, d1h_next, d24_next] =
+            compute_all_window_deltas(&curr, &anchors, t_next, t_next, stale_ms);
+        assert!(!d15_next.unwrap().broke_lower_bound);
+        assert!(!d1h_next.unwrap().broke_lower_bound);
+        assert!(d24_next.unwrap().broke_lower_bound);
     }
 }
