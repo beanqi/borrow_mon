@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BORROW_MON · CEX 公共借贷池实时监控终端</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top System & Collector Health Header -->
+    <header class="top-header">
+      <div class="brand-bar">
+        <div class="brand-identity">
+          <span class="brand-dot" id="global-health-dot"></span>
+          <div>
+            <div class="brand-title-row">
+              <h1 class="brand-title">BORROW_MON</h1>
+              <span class="brand-tag">CEX 借贷池实时观测终端</span>
+            </div>
+            <p class="brand-subtitle">Binance · Bybit · KuCoin · OKX 跨所公共借币库存、利率异动与枯竭监控</p>
+          </div>
+        </div>
+
+        <div class="header-metrics-controls">
+          <div class="kpi-strip">
+            <div class="kpi-item">
+              <span class="kpi-label">监控借贷池</span>
+              <span class="kpi-value tabular" id="stat-total-pools">—</span>
+            </div>
+            <div class="kpi-divider"></div>
+            <div class="kpi-item">
+              <span class="kpi-label">活跃币种序列</span>
+              <span class="kpi-value tabular" id="stat-total-series">—</span>
+            </div>
+            <div class="kpi-divider"></div>
+            <div class="kpi-item">
+              <span class="kpi-label">快照更新时间</span>
+              <div class="kpi-ts-wrap">
+                <span class="kpi-value tabular" id="stat-generated-at">—</span>
+                <span class="kpi-age tabular" id="stat-generated-age">等待首帧</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="refresh-controls">
+            <label class="auto-refresh-switch" title="开启后每 15 秒自动拉取最新快照">
+              <input type="checkbox" id="auto-refresh-toggle" checked>
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+              <span class="switch-label">15s 自动刷新</span>
+              <span class="countdown-pill tabular" id="auto-refresh-countdown">15s</span>
+            </label>
+            <button type="button" class="btn btn-primary" id="btn-refresh-now">
+              <svg class="icon-refresh" id="refresh-spinner" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path fill="currentColor" d="M13.65 2.35A7.95 7.95 0 0 0 8 0a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 8 2c1.66 0 3.14.69 4.22 1.78L9 7h7V0l-2.35 2.35z"/>
+              </svg>
+              <span>立即刷新</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Alert Banners (Network Fault / Stale Data Explicit Distinction) -->
+      <div class="alert-banner alert-error" id="api-error-banner" hidden>
+        <div class="alert-content">
+          <span class="alert-badge">接口通信异常</span>
+          <span id="api-error-text">无法连接后端 /api/dashboard 接口</span>
+        </div>
+        <button type="button" class="btn btn-xs" id="btn-error-retry">重试拉取</button>
+      </div>
+
+      <div class="alert-banner alert-stale" id="stale-warning-banner" hidden>
+        <div class="alert-content">
+          <span class="alert-badge">数据失联陈旧警告</span>
+          <span id="stale-warning-text">部分采集池已超时失联（Stale）！失联池展示的是断流前历史残留快照，<strong>绝不代表当前可借额度稳定未变</strong>。</span>
+        </div>
+      </div>
+
+      <!-- 9 Pools Collector Status Grid -->
+      <div class="collector-grid" id="collector-grid" aria-label="各交易所借贷池采集状态">
+        <!-- Populated dynamically from collectors[] -->
+      </div>
+    </header>
+
+    <!-- Anomaly Leaderboard Panel -->
+    <section class="panel anomaly-panel" aria-labelledby="anomaly-heading">
+      <div class="panel-header">
+        <div class="panel-title-group">
+          <h2 class="panel-title" id="anomaly-heading">多窗口异动龙虎榜</h2>
+          <span class="zero-filter-note" title="默认不过滤任何小市值币种，几美元微盘异动同样直出展示">全量直出 · 默认 $0 门槛（含微盘小币种）</span>
+        </div>
+        <div class="segmented-tabs" id="anomaly-window-tabs" role="tablist" aria-label="异动统计时间窗口">
+          <button type="button" class="seg-btn active" data-window="w15m" role="tab" aria-selected="true">15分钟异动</button>
+          <button type="button" class="seg-btn" data-window="w1h" role="tab" aria-selected="false">1小时异动</button>
+          <button type="button" class="seg-btn" data-window="w24h" role="tab" aria-selected="false">24小时异动</button>
+        </div>
+      </div>
+
+      <div class="anomaly-grid">
+        <!-- 1. Drops -->
+        <div class="subboard subboard-drop">
+          <div class="subboard-header">
+            <div class="subboard-title">
+              <span class="subboard-indicator ind-drop"></span>
+              <h3>库存跌幅榜（被借空/抽水）</h3>
+            </div>
+            <span class="subboard-count tabular" id="count-drops">0</span>
+          </div>
+          <div class="subboard-list" id="list-drops"></div>
+        </div>
+
+        <!-- 2. Refills -->
+        <div class="subboard subboard-refill">
+          <div class="subboard-header">
+            <div class="subboard-title">
+              <span class="subboard-indicator ind-refill"></span>
+              <h3>库存释放榜（归还/补池）</h3>
+            </div>
+            <span class="subboard-count tabular" id="count-refills">0</span>
+          </div>
+          <div class="subboard-list" id="list-refills"></div>
+        </div>
+
+        <!-- 3. APR Spikes -->
+        <div class="subboard subboard-apr">
+          <div class="subboard-header">
+            <div class="subboard-title">
+              <span class="subboard-indicator ind-apr"></span>
+              <h3>利率跳升榜</h3>
+            </div>
+            <span class="subboard-count tabular" id="count-apr-spikes">0</span>
+          </div>
+          <div class="subboard-list" id="list-apr-spikes"></div>
+        </div>
+
+        <!-- 4. Key Signals: Depleted & OKX Broke >X Bound -->
+        <div class="subboard subboard-signal">
+          <div class="subboard-header">
+            <div class="subboard-title">
+              <span class="subboard-indicator ind-signal"></span>
+              <h3>重点信号池（枯竭 &amp; 破 &gt;X 阈值）</h3>
+            </div>
+            <span class="subboard-count tabular" id="count-signals">0</span>
+          </div>
+          <div class="subboard-list" id="list-signals"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Full-Market Multi-Pool Overview Table -->
+    <section class="panel table-panel" aria-labelledby="overview-heading">
+      <div class="panel-header table-panel-header">
+        <div class="panel-title-group">
+          <h2 class="panel-title" id="overview-heading">全市场多池实时总览</h2>
+          <span class="match-counter tabular" id="table-match-summary">加载中...</span>
+        </div>
+        <div class="delta-window-group">
+          <span class="control-caption">变化率窗口 (Δ):</span>
+          <div class="segmented-tabs segmented-sm" id="filter-delta-tabs" role="group" aria-label="表格变化率窗口">
+            <button type="button" class="seg-btn active" data-delta="15m">15m</button>
+            <button type="button" class="seg-btn" data-delta="1h">1h</button>
+            <button type="button" class="seg-btn" data-delta="24h">24h</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Filter Bar -->
+      <div class="filter-bar">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path fill="currentColor" d="M11.74 10.34a6.5 6.5 0 1 0-1.4 1.4l3.85 3.85a1 1 0 0 0 1.41-1.41l-3.86-3.84zM6.5 11a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/>
+          </svg>
+          <input type="text" id="filter-asset" class="search-input" placeholder="搜索币种代码 (如 BTC, ETH, PEPE)..." autocomplete="off" spellcheck="false">
+          <button type="button" class="search-clear" id="btn-clear-search" title="清空搜索" hidden>&times;</button>
+        </div>
+
+        <div class="filter-group">
+          <span class="filter-label">交易所</span>
+          <div class="pill-group" id="filter-exchange-pills">
+            <button type="button" class="filter-pill active" data-exchange="all">全部</button>
+            <button type="button" class="filter-pill" data-exchange="binance">Binance</button>
+            <button type="button" class="filter-pill" data-exchange="bybit">Bybit</button>
+            <button type="button" class="filter-pill" data-exchange="kucoin">KuCoin</button>
+            <button type="button" class="filter-pill" data-exchange="okx">OKX</button>
+          </div>
+        </div>
+
+        <div class="filter-group">
+          <label class="filter-label" for="filter-pool">借贷池</label>
+          <select id="filter-pool" class="filter-select">
+            <option value="all">全部借贷池 (9)</option>
+            <option value="cross_margin">全仓杠杆 (Binance)</option>
+            <option value="vip_fixed">VIP 固息借贷 (Binance)</option>
+            <option value="spot_margin_flex">现货杠杆活期 (Bybit)</option>
+            <option value="spot_margin_fixed">现货杠杆定期 (Bybit)</option>
+            <option value="crypto_loan_flex">质押借币活期 (Bybit)</option>
+            <option value="crypto_loan_fixed">质押借币定期 (Bybit)</option>
+            <option value="margin">杠杆借贷 (KuCoin)</option>
+            <option value="market_loan">市场借币 (OKX)</option>
+            <option value="vip_loan">VIP 借币 (OKX)</option>
+          </select>
+        </div>
+
+        <div class="filter-group">
+          <span class="filter-label">状态</span>
+          <div class="pill-group" id="filter-status-pills">
+            <button type="button" class="filter-pill active" data-status="all">全部</button>
+            <button type="button" class="filter-pill" data-status="healthy">正常</button>
+            <button type="button" class="filter-pill" data-status="depleted">池已枯竭</button>
+            <button type="button" class="filter-pill" data-status="stale">数据失联</button>
+            <button type="button" class="filter-pill" data-status="unconfigured">待填 Key</button>
+          </div>
+        </div>
+
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-filters" hidden>重置筛选</button>
+      </div>
+
+      <!-- Data Table -->
+      <div class="table-scroll-wrap">
+        <table class="data-table">
+          <thead id="overview-thead">
+            <tr>
+              <th class="col-left sortable" data-sort="asset">
+                <span class="th-inner">币种 <span class="sort-icon">⇅</span></span>
+              </th>
+              <th class="col-left sortable" data-sort="pool">
+                <span class="th-inner">交易所 / 借贷池 <span class="sort-icon">⇅</span></span>
+              </th>
+              <th class="col-right sortable" data-sort="available">
+                <span class="th-inner">剩余可借数量 <span class="sort-icon">⇅</span></span>
+              </th>
+              <th class="col-right sortable active-sort" data-sort="usdt_value">
+                <span class="th-inner">折合 USDT 货值 <span class="sort-icon">▼</span></span>
+              </th>
+              <th class="col-right sortable" data-sort="apr">
+                <span class="th-inner">年化利率 APR <span class="sort-icon">⇅</span></span>
+              </th>
+              <th class="col-right sortable" data-sort="abs_amount">
+                <span class="th-inner">数量变化 (<span class="js-delta-col-label">15m</span> Δ) <span class="sort-icon">⇅</span></span>
+              </th>
+              <th class="col-right sortable" data-sort="abs_usdt">
+                <span class="th-inner">货值变化 (<span class="js-delta-col-label">15m</span> Δ USDT) <span class="sort-icon">⇅</span></span>
+              </th>
+              <th class="col-right sortable" data-sort="pct">
+                <span class="th-inner">涨跌幅 (<span class="js-delta-col-label">15m</span> Δ%) <span class="sort-icon">⇅</span></span>
+              </th>
+              <th class="col-right sortable" data-sort="updated_ts_ms">
+                <span class="th-inner">状态 / 更新时间 <span class="sort-icon">⇅</span></span>
+              </th>
+            </tr>
+          </thead>
+          <tbody id="overview-tbody">
+            <tr>
+              <td colspan="9" class="table-empty-cell">正在拉取全市场借贷池快照...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Pagination Footer -->
+      <div class="pagination-bar">
+        <div class="pagination-left">
+          <label class="page-size-label" for="page-size-select">每页显示</label>
+          <select id="page-size-select" class="filter-select select-sm">
+            <option value="50">50 条</option>
+            <option value="100" selected>100 条</option>
+            <option value="200">200 条</option>
+          </select>
+          <span class="pagination-range tabular" id="pagination-info">—</span>
+        </div>
+
+        <div class="pagination-controls">
+          <button type="button" class="btn btn-page" id="btn-page-first" title="首页">&laquo; 首页</button>
+          <button type="button" class="btn btn-page" id="btn-page-prev" title="上一页">&lsaquo; 上一页</button>
+          <span class="page-indicator tabular" id="page-indicator">第 1 / 1 页</span>
+          <button type="button" class="btn btn-page" id="btn-page-next" title="下一页">下一页 &rsaquo;</button>
+          <button type="button" class="btn btn-page" id="btn-page-last" title="末页">末页 &raquo;</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Single-Asset Cross-Exchange Historical Trend Modal -->
+  <div class="modal-backdrop" id="history-modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-asset-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <div class="modal-asset-heading">
+            <span class="modal-asset-ticker" id="modal-asset-title">BTC</span>
+            <span class="modal-asset-subtitle">跨所多借贷池历史趋势对比</span>
+          </div>
+          <div class="modal-meta-chips" id="modal-asset-meta"></div>
+        </div>
+
+        <div class="modal-controls-right">
+          <div class="segmented-tabs segmented-sm" id="history-range-tabs" role="group" aria-label="历史回溯时间跨度">
+            <button type="button" class="seg-btn" data-range="6h">6小时</button>
+            <button type="button" class="seg-btn active" data-range="24h">24小时</button>
+            <button type="button" class="seg-btn" data-range="7d">7天</button>
+            <button type="button" class="seg-btn" data-range="30d">30天</button>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-refresh" title="重新拉取该币种最新历史曲线">刷新曲线</button>
+          <button type="button" class="modal-close-btn" id="btn-modal-close" aria-label="关闭弹窗">&times;</button>
+        </div>
+      </div>
+
+      <!-- Clickable Pool Series Legend -->
+      <div class="modal-legend-bar">
+        <div class="legend-label-group">
+          <span class="legend-caption">监控池图例（点击切换显隐）:</span>
+          <button type="button" class="btn-link" id="btn-legend-all" hidden>全部显示</button>
+        </div>
+        <div class="series-legend-list" id="history-legend"></div>
+      </div>
+
+      <div class="modal-status-bar" id="history-status-msg" hidden></div>
+
+      <!-- Stacked Dual High-DPI Canvas Charts -->
+      <div class="charts-stack" id="charts-stack">
+        <!-- Top Chart: Remaining Borrowable Inventory -->
+        <div class="chart-card">
+          <div class="chart-card-header">
+            <div class="chart-title-group">
+              <h3 class="chart-title">跨所多池剩余可借库存历史曲线</h3>
+              <span class="chart-bound-key">
+                <span class="key-item"><span class="key-line-solid"></span> 精确额度</span>
+                <span class="key-item"><span class="key-line-dashed"></span><span class="key-dot-hollow"></span> OKX &gt;X 下界脱敏</span>
+              </span>
+            </div>
+            <div class="segmented-tabs segmented-xs" id="history-unit-tabs" role="group" aria-label="库存纵轴计价单位">
+              <button type="button" class="seg-btn active" data-unit="coin">币本位数量</button>
+              <button type="button" class="seg-btn" data-unit="usdt">USDT 货值</button>
+            </div>
+          </div>
+          <div class="chart-stage chart-stage-inventory">
+            <canvas id="chart-inventory"></canvas>
+          </div>
+        </div>
+
+        <!-- Bottom Chart: APR (%) -->
+        <div class="chart-card">
+          <div class="chart-card-header">
+            <div class="chart-title-group">
+              <h3 class="chart-title">跨所多池借币年化利率 APR (%) 历史曲线</h3>
+              <span class="chart-unit-hint">纵轴单位: 年化百分比 (%)</span>
+            </div>
+          </div>
+          <div class="chart-stage chart-stage-apr">
+            <canvas id="chart-apr"></canvas>
+          </div>
+        </div>
+
+        <!-- Shared Multi-Series Floating Tooltip -->
+        <div class="chart-tooltip" id="chart-tooltip" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Instant Global Hover Tooltip (APR Raw Rate & Collector Error Details) -->
+  <div class="floating-tooltip" id="floating-tooltip" hidden></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>
