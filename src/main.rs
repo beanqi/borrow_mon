@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use borrow_mon::collectors::binance::run_binance_collector;
+use borrow_mon::collectors::bitget::run_bitget_collector;
 use borrow_mon::collectors::bybit::run_bybit_collector;
 use borrow_mon::collectors::kucoin::run_kucoin_collector;
 use borrow_mon::collectors::okx::run_okx_collector;
@@ -62,12 +63,17 @@ fn spawn_collectors(
     cfg: &AppConfig,
     client: reqwest::Client,
     event_tx: mpsc::Sender<CollectorEvent>,
-) -> [JoinHandle<()>; 4] {
+) -> [JoinHandle<()>; 5] {
     let poll_secs = cfg.poll_interval_secs;
     [
         tokio::spawn(run_binance_collector(
             client.clone(),
             cfg.binance.clone(),
+            poll_secs,
+            event_tx.clone(),
+        )),
+        tokio::spawn(run_bitget_collector(
+            client.clone(),
             poll_secs,
             event_tx.clone(),
         )),
@@ -116,7 +122,7 @@ async fn wait_for_shutdown_signal() {
 }
 
 async fn shutdown_pipeline(
-    collectors: [JoinHandle<()>; 4],
+    collectors: [JoinHandle<()>; 5],
     engine_handle: JoinHandle<()>,
     storage_handle: JoinHandle<()>,
 ) {
@@ -222,7 +228,7 @@ mod tests {
         let keyless_banner = format_startup_banner(&cfg, addr, 0);
         assert!(keyless_banner.contains("http://127.0.0.1:18089"));
         assert!(keyless_banner.contains("configured=[none]"));
-        assert!(keyless_banner.contains("keyless=[binance,bybit,kucoin,okx]"));
+        assert!(keyless_banner.contains("keyless=[binance,bitget,bybit,kucoin,okx]"));
 
         cfg.binance.api_key = "k".to_string();
         cfg.binance.api_secret = "s".to_string();
@@ -232,7 +238,7 @@ mod tests {
         let mixed_banner = format_startup_banner(&cfg, addr, 42);
         assert!(mixed_banner.contains("seeded_snapshots=42"));
         assert!(mixed_banner.contains("configured=[binance,okx]"));
-        assert!(mixed_banner.contains("keyless=[bybit,kucoin]"));
+        assert!(mixed_banner.contains("keyless=[bitget,bybit,kucoin]"));
     }
 
     fn make_usdt_snap(available: f64, apr: Option<f64>, ts_ms: u64) -> PoolSnapshot {
@@ -266,7 +272,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(dash.total_pools, 9);
+        assert_eq!(dash.total_pools, 12);
         assert_eq!(dash.rows.len(), 1);
         assert_eq!(dash.rows[0].available, 750_000.0);
         assert!(dash.rows[0].delta_15m.is_some());

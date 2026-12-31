@@ -5,6 +5,7 @@ use std::collections::HashMap;
 #[serde(rename_all = "snake_case")]
 pub enum Exchange {
     Binance,
+    Bitget,
     Bybit,
     #[serde(rename = "kucoin")]
     KuCoin,
@@ -12,10 +13,17 @@ pub enum Exchange {
 }
 
 impl Exchange {
-    pub const ALL: [Self; 4] = [Self::Binance, Self::Bybit, Self::KuCoin, Self::Okx];
+    pub const ALL: [Self; 5] = [
+        Self::Binance,
+        Self::Bitget,
+        Self::Bybit,
+        Self::KuCoin,
+        Self::Okx,
+    ];
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Binance => "binance",
+            Self::Bitget => "bitget",
             Self::Bybit => "bybit",
             Self::KuCoin => "kucoin",
             Self::Okx => "okx",
@@ -25,6 +33,7 @@ impl Exchange {
     pub fn from_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "binance" => Some(Self::Binance),
+            "bitget" => Some(Self::Bitget),
             "bybit" => Some(Self::Bybit),
             "kucoin" => Some(Self::KuCoin),
             "okx" => Some(Self::Okx),
@@ -50,6 +59,9 @@ pub enum PoolKind {
 pub const ALL_POOLS: &[(Exchange, PoolKind)] = &[
     (Exchange::Binance, PoolKind::CrossMargin),
     (Exchange::Binance, PoolKind::VipFixed),
+    (Exchange::Bitget, PoolKind::Margin),
+    (Exchange::Bitget, PoolKind::CryptoLoanFlex),
+    (Exchange::Bitget, PoolKind::CryptoLoanFixed),
     (Exchange::Bybit, PoolKind::SpotMarginFlex),
     (Exchange::Bybit, PoolKind::SpotMarginFixed),
     (Exchange::Bybit, PoolKind::CryptoLoanFlex),
@@ -63,6 +75,9 @@ pub const fn pool_label(exchange: Exchange, pool: PoolKind) -> &'static str {
     match (exchange, pool) {
         (Exchange::Binance, PoolKind::CrossMargin) => "Binance 全仓杠杆",
         (Exchange::Binance, PoolKind::VipFixed) => "Binance VIP固息借贷",
+        (Exchange::Bitget, PoolKind::Margin) => "Bitget 杠杆借贷池",
+        (Exchange::Bitget, PoolKind::CryptoLoanFlex) => "Bitget 质押借币活期",
+        (Exchange::Bitget, PoolKind::CryptoLoanFixed) => "Bitget 质押借币定期",
         (Exchange::Bybit, PoolKind::SpotMarginFlex) => "Bybit 现货杠杆活期",
         (Exchange::Bybit, PoolKind::SpotMarginFixed) => "Bybit 现货杠杆定期",
         (Exchange::Bybit, PoolKind::CryptoLoanFlex) => "Bybit 质押借币活期",
@@ -333,9 +348,10 @@ mod tests {
 
     #[test]
     fn exchange_serde_and_roundtrip() {
-        assert_eq!(Exchange::ALL.len(), 4);
+        assert_eq!(Exchange::ALL.len(), 5);
         let expected = [
             (Exchange::Binance, "binance"),
+            (Exchange::Bitget, "bitget"),
             (Exchange::Bybit, "bybit"),
             (Exchange::KuCoin, "kucoin"),
             (Exchange::Okx, "okx"),
@@ -354,9 +370,9 @@ mod tests {
 
     #[test]
     fn pools_and_wire_enums_match_frontend_contract() {
-        assert_eq!(ALL_POOLS.len(), 9);
+        assert_eq!(ALL_POOLS.len(), 12);
         for &(ex, pool) in ALL_POOLS {
-            assert!(!pool_label(ex, pool).is_empty());
+            assert_ne!(pool_label(ex, pool), "其他借贷池");
         }
         let checks = [
             (

@@ -5,21 +5,37 @@
 
   const EXCHANGE_META = {
     binance: { name: "Binance", cls: "ex-binance" },
+    bitget: { name: "Bitget", cls: "ex-bitget" },
     bybit: { name: "Bybit", cls: "ex-bybit" },
     kucoin: { name: "KuCoin", cls: "ex-kucoin" },
     okx: { name: "OKX", cls: "ex-okx" },
   };
 
   const POOL_META = {
-    cross_margin: { zh: "全仓杠杆", exchange: "binance", color: "#f3ba2f" },
-    vip_fixed: { zh: "VIP 固息借贷", exchange: "binance", color: "#fde047" },
-    spot_margin_flex: { zh: "现货杠杆活期", exchange: "bybit", color: "#fb923c" },
-    spot_margin_fixed: { zh: "现货杠杆定期", exchange: "bybit", color: "#fb7185" },
-    crypto_loan_flex: { zh: "质押借币活期", exchange: "bybit", color: "#c084fc" },
-    crypto_loan_fixed: { zh: "质押借币定期", exchange: "bybit", color: "#e879f9" },
-    margin: { zh: "杠杆借贷", exchange: "kucoin", color: "#2dd4bf" },
-    market_loan: { zh: "市场借币", exchange: "okx", color: "#38bdf8" },
-    vip_loan: { zh: "VIP 借币", exchange: "okx", color: "#818cf8" },
+    cross_margin: { zh: "全仓杠杆", color: "#f3ba2f" },
+    vip_fixed: { zh: "VIP 固息借贷", color: "#fde047" },
+    spot_margin_flex: { zh: "现货杠杆活期", color: "#fb923c" },
+    spot_margin_fixed: { zh: "现货杠杆定期", color: "#fb7185" },
+    crypto_loan_flex: { zh: "质押借币活期", color: "#c084fc" },
+    crypto_loan_fixed: { zh: "质押借币定期", color: "#e879f9" },
+    margin: { zh: "杠杆借贷池", color: "#2dd4bf" },
+    market_loan: { zh: "市场借币", color: "#38bdf8" },
+    vip_loan: { zh: "VIP 借币", color: "#818cf8" },
+  };
+
+  const SERIES_COLOR_BY_KEY = {
+    "binance:cross_margin": "#f3ba2f",
+    "binance:vip_fixed": "#fde047",
+    "bitget:margin": "#00e5ff",
+    "bitget:crypto_loan_flex": "#4ade80",
+    "bitget:crypto_loan_fixed": "#a3e635",
+    "bybit:spot_margin_flex": "#fb923c",
+    "bybit:spot_margin_fixed": "#fb7185",
+    "bybit:crypto_loan_flex": "#c084fc",
+    "bybit:crypto_loan_fixed": "#e879f9",
+    "kucoin:margin": "#2dd4bf",
+    "okx:market_loan": "#38bdf8",
+    "okx:vip_loan": "#818cf8",
   };
 
   const FALLBACK_SERIES_COLORS = [
@@ -214,7 +230,26 @@
   }
 
   function seriesColor(exchange, pool, idx) {
-    return POOL_META[pool]?.color || FALLBACK_SERIES_COLORS[idx % FALLBACK_SERIES_COLORS.length];
+    return (
+      SERIES_COLOR_BY_KEY[poolKey(exchange, pool)] ||
+      POOL_META[pool]?.color ||
+      FALLBACK_SERIES_COLORS[idx % FALLBACK_SERIES_COLORS.length]
+    );
+  }
+
+  function matchesPoolFilter(exchange, pool, filterVal) {
+    if (!filterVal || filterVal === "all") return true;
+    if (filterVal.includes(":")) return poolKey(exchange, pool) === filterVal;
+    return pool === filterVal;
+  }
+
+  function isCardActiveFilter(exchange, pool) {
+    const cardKey = poolKey(exchange, pool);
+    return (
+      (state.filters.exchange === "all" || state.filters.exchange === exchange) &&
+      (state.filters.pool === cardKey ||
+        (state.filters.exchange === exchange && state.filters.pool === pool))
+    );
   }
 
   function formatAmount(val, signed = false) {
@@ -438,8 +473,7 @@
       .map((c) => {
         const meta = COLLECTOR_STATE_META[c.state] || COLLECTOR_STATE_META.unconfigured;
         const label = poolFullZh(c.exchange, c.pool, c.label);
-        const isFilteredHere =
-          state.filters.exchange === c.exchange && state.filters.pool === c.pool;
+        const isFilteredHere = isCardActiveFilter(c.exchange, c.pool);
         const ageStr =
           c.state === "unconfigured"
             ? "未配置凭证"
@@ -652,7 +686,7 @@
     for (let i = 0; i < allRows.length; i++) {
       const r = allRows[i];
       if (ex !== "all" && r.exchange !== ex) continue;
-      if (pool !== "all" && r.pool !== pool) continue;
+      if (!matchesPoolFilter(r.exchange, r.pool, pool)) continue;
       if (st !== "all" && r.status !== st) continue;
       if (q && !String(r.asset || "").toUpperCase().includes(q)) continue;
       matched.push(r);
@@ -1695,12 +1729,12 @@
       const pool = card.dataset.pool;
       if (!ex || !pool) return;
 
-      if (state.filters.exchange === ex && state.filters.pool === pool) {
+      if (isCardActiveFilter(ex, pool)) {
         state.filters.exchange = "all";
         state.filters.pool = "all";
       } else {
         state.filters.exchange = ex;
-        state.filters.pool = pool;
+        state.filters.pool = poolKey(ex, pool);
       }
       state.pagination.page = 1;
       syncPillActive(dom.filterExchangePills, "exchange", state.filters.exchange);
@@ -1760,7 +1794,16 @@
     dom.filterExchangePills.addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-exchange]");
       if (!btn) return;
-      state.filters.exchange = btn.dataset.exchange;
+      const nextEx = btn.dataset.exchange;
+      state.filters.exchange = nextEx;
+      if (
+        nextEx !== "all" &&
+        state.filters.pool.includes(":") &&
+        !state.filters.pool.startsWith(`${nextEx}:`)
+      ) {
+        state.filters.pool = "all";
+        dom.filterPool.value = "all";
+      }
       state.pagination.page = 1;
       syncPillActive(dom.filterExchangePills, "exchange", state.filters.exchange);
       renderHeaderAndCollectors();
@@ -1768,7 +1811,15 @@
     });
 
     dom.filterPool.addEventListener("change", () => {
-      state.filters.pool = dom.filterPool.value;
+      const nextPool = dom.filterPool.value;
+      state.filters.pool = nextPool;
+      if (nextPool.includes(":")) {
+        const [poolEx] = nextPool.split(":");
+        if (state.filters.exchange !== "all" && state.filters.exchange !== poolEx) {
+          state.filters.exchange = poolEx;
+          syncPillActive(dom.filterExchangePills, "exchange", poolEx);
+        }
+      }
       state.pagination.page = 1;
       renderHeaderAndCollectors();
       applyFiltersAndSort();

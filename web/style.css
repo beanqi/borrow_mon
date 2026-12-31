@@ -43,6 +43,7 @@
   --blue-border: rgba(59, 130, 246, 0.45);
 
   --ex-binance: #f3ba2f;
+  --ex-bitget: #00e5ff;
   --ex-bybit: #fb923c;
   --ex-kucoin: #2dd4bf;
   --ex-okx: #60a5fa;
@@ -418,7 +419,7 @@ body {
   color: #ffffff;
 }
 
-/* 9-Pool Collector Grid */
+/* 12-Pool Collector Grid */
 .collector-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(182px, 1fr));
@@ -426,7 +427,7 @@ body {
 }
 @media (min-width: 1580px) {
   .collector-grid {
-    grid-template-columns: repeat(9, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
   }
 }
 
@@ -584,6 +585,11 @@ body {
   color: var(--ex-binance);
   background: rgba(243, 186, 47, 0.12);
   border-color: rgba(243, 186, 47, 0.3);
+}
+.ex-bitget {
+  color: var(--ex-bitget);
+  background: rgba(0, 229, 255, 0.12);
+  border-color: rgba(0, 229, 255, 0.32);
 }
 .ex-bybit {
   color: var(--ex-bybit);

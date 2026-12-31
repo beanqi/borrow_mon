@@ -10,6 +10,7 @@ use crate::sign;
 use crate::types::{CollectorEvent, Exchange, PoolKind, PoolSnapshot};
 
 pub mod binance;
+pub mod bitget;
 pub mod bybit;
 pub mod bybit_parse;
 pub mod kucoin;
