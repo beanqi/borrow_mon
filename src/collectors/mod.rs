@@ -13,6 +13,8 @@ pub mod binance;
 pub mod bitget;
 pub mod bybit;
 pub mod bybit_parse;
+pub mod gate;
+pub mod gate_soup;
 pub mod kucoin;
 pub mod okx;
 

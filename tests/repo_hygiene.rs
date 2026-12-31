@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_PROD_LINES_PER_FILE: usize = 350;
 const BANNED_SYNC_TOKENS: &[&str] = &["Mutex", "RwLock", "DashMap", "dashmap", "parking_lot"];
+const UNSAFE_SANDBOX_FILE: &str = "src/collectors/gate_soup.rs";
 
 const HARNESS_DOC_LIMITS: &[(&str, usize)] = &[
     ("AGENTS.md", 60),
@@ -108,6 +109,11 @@ fn extract_production_lines(source: &str) -> Vec<(usize, &str)> {
     prod_lines
 }
 
+fn contains_ident(code: &str, ident: &str) -> bool {
+    code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == ident)
+}
+
 fn scan_source_violations(rel_path: &str, source: &str, violations: &mut Vec<String>) {
     let prod_lines = extract_production_lines(source);
     if prod_lines.len() > MAX_PROD_LINES_PER_FILE {
@@ -126,6 +132,14 @@ fn scan_source_violations(rel_path: &str, source: &str, violations: &mut Vec<Str
                      (use mpsc channels + single-writer Engine instead)"
                 ));
             }
+        }
+        if rel_path != UNSAFE_SANDBOX_FILE
+            && (code.contains("allow(unsafe_code)") || contains_ident(code, "unsafe"))
+        {
+            violations.push(format!(
+                "{rel_path}:{line_no}: `unsafe` is strictly sandboxed to `{UNSAFE_SANDBOX_FILE}` \
+                 (found `{code}`)"
+            ));
         }
     }
 }
@@ -210,4 +224,13 @@ fn scanner_ignores_cfg_test_and_comments_but_catches_prod_locks() {
     scan_source_violations("src/bad.rs", dirty_prod, &mut dirty_violations);
     assert_eq!(dirty_violations.len(), 1);
     assert!(dirty_violations[0].contains("RwLock"));
+
+    let unapproved_unsafe = "#[allow(unsafe_code)]\nunsafe fn leak() {}\n";
+    let mut unsafe_violations = Vec::new();
+    scan_source_violations("src/other.rs", unapproved_unsafe, &mut unsafe_violations);
+    assert_eq!(unsafe_violations.len(), 2);
+
+    let mut sandboxed_ok = Vec::new();
+    scan_source_violations(UNSAFE_SANDBOX_FILE, unapproved_unsafe, &mut sandboxed_ok);
+    assert!(sandboxed_ok.is_empty(), "{sandboxed_ok:?}");
 }

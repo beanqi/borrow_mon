@@ -7,16 +7,18 @@ pub enum Exchange {
     Binance,
     Bitget,
     Bybit,
+    Gate,
     #[serde(rename = "kucoin")]
     KuCoin,
     Okx,
 }
 
 impl Exchange {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Binance,
         Self::Bitget,
         Self::Bybit,
+        Self::Gate,
         Self::KuCoin,
         Self::Okx,
     ];
@@ -25,6 +27,7 @@ impl Exchange {
             Self::Binance => "binance",
             Self::Bitget => "bitget",
             Self::Bybit => "bybit",
+            Self::Gate => "gate",
             Self::KuCoin => "kucoin",
             Self::Okx => "okx",
         }
@@ -35,6 +38,7 @@ impl Exchange {
             "binance" => Some(Self::Binance),
             "bitget" => Some(Self::Bitget),
             "bybit" => Some(Self::Bybit),
+            "gate" => Some(Self::Gate),
             "kucoin" => Some(Self::KuCoin),
             "okx" => Some(Self::Okx),
             _ => None,
@@ -66,6 +70,7 @@ pub const ALL_POOLS: &[(Exchange, PoolKind)] = &[
     (Exchange::Bybit, PoolKind::SpotMarginFixed),
     (Exchange::Bybit, PoolKind::CryptoLoanFlex),
     (Exchange::Bybit, PoolKind::CryptoLoanFixed),
+    (Exchange::Gate, PoolKind::Margin),
     (Exchange::KuCoin, PoolKind::Margin),
     (Exchange::Okx, PoolKind::MarketLoan),
     (Exchange::Okx, PoolKind::VipLoan),
@@ -82,6 +87,7 @@ pub const fn pool_label(exchange: Exchange, pool: PoolKind) -> &'static str {
         (Exchange::Bybit, PoolKind::SpotMarginFixed) => "Bybit 现货杠杆定期",
         (Exchange::Bybit, PoolKind::CryptoLoanFlex) => "Bybit 质押借币活期",
         (Exchange::Bybit, PoolKind::CryptoLoanFixed) => "Bybit 质押借币定期",
+        (Exchange::Gate, PoolKind::Margin) => "Gate 余币宝借贷池",
         (Exchange::KuCoin, PoolKind::Margin) => "KuCoin 杠杆借贷池",
         (Exchange::Okx, PoolKind::MarketLoan) => "OKX 市场借贷",
         (Exchange::Okx, PoolKind::VipLoan) => "OKX VIP借贷",
@@ -348,11 +354,12 @@ mod tests {
 
     #[test]
     fn exchange_serde_and_roundtrip() {
-        assert_eq!(Exchange::ALL.len(), 5);
+        assert_eq!(Exchange::ALL.len(), 6);
         let expected = [
             (Exchange::Binance, "binance"),
             (Exchange::Bitget, "bitget"),
             (Exchange::Bybit, "bybit"),
+            (Exchange::Gate, "gate"),
             (Exchange::KuCoin, "kucoin"),
             (Exchange::Okx, "okx"),
         ];
@@ -370,7 +377,7 @@ mod tests {
 
     #[test]
     fn pools_and_wire_enums_match_frontend_contract() {
-        assert_eq!(ALL_POOLS.len(), 12);
+        assert_eq!(ALL_POOLS.len(), 13);
         for &(ex, pool) in ALL_POOLS {
             assert_ne!(pool_label(ex, pool), "其他借贷池");
         }

@@ -18,7 +18,7 @@
               <h1 class="brand-title">BORROW_MON</h1>
               <span class="brand-tag">CEX 借贷池实时观测终端</span>
             </div>
-            <p class="brand-subtitle">Binance · Bitget · Bybit · KuCoin · OKX 跨所公共借币库存、利率异动与枯竭监控</p>
+            <p class="brand-subtitle">Binance · Bitget · Bybit · Gate · KuCoin · OKX 跨所公共借币库存、利率异动与枯竭监控</p>
           </div>
         </div>
 
@@ -76,7 +76,7 @@
         </div>
       </div>
 
-      <!-- 12 Pools Collector Status Grid -->
+      <!-- 13 Pools Collector Status Grid -->
       <div class="collector-grid" id="collector-grid" aria-label="各交易所借贷池采集状态">
         <!-- Populated dynamically from collectors[] -->
       </div>
@@ -181,6 +181,7 @@
             <button type="button" class="filter-pill" data-exchange="binance">Binance</button>
             <button type="button" class="filter-pill" data-exchange="bitget">Bitget</button>
             <button type="button" class="filter-pill" data-exchange="bybit">Bybit</button>
+            <button type="button" class="filter-pill" data-exchange="gate">Gate</button>
             <button type="button" class="filter-pill" data-exchange="kucoin">KuCoin</button>
             <button type="button" class="filter-pill" data-exchange="okx">OKX</button>
           </div>
@@ -189,7 +190,7 @@
         <div class="filter-group">
           <label class="filter-label" for="filter-pool">借贷池</label>
           <select id="filter-pool" class="filter-select">
-            <option value="all">全部借贷池 (12)</option>
+            <option value="all">全部借贷池 (13)</option>
             <option value="binance:cross_margin">全仓杠杆 (Binance)</option>
             <option value="binance:vip_fixed">VIP 固息借贷 (Binance)</option>
             <option value="bitget:margin">杠杆借贷池 (Bitget)</option>
@@ -199,6 +200,7 @@
             <option value="bybit:spot_margin_fixed">现货杠杆定期 (Bybit)</option>
             <option value="bybit:crypto_loan_flex">质押借币活期 (Bybit)</option>
             <option value="bybit:crypto_loan_fixed">质押借币定期 (Bybit)</option>
+            <option value="gate:margin">余币宝借贷池 (Gate)</option>
             <option value="kucoin:margin">杠杆借贷池 (KuCoin)</option>
             <option value="okx:market_loan">市场借币 (OKX)</option>
             <option value="okx:vip_loan">VIP 借币 (OKX)</option>

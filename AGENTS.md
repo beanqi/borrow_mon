@@ -12,7 +12,7 @@
 - **单包极简尺度**：保持单 Crate 扁平模块；`src/**/*.rs` 每个文件**生产代码 `<= 350` 行**（自动忽略文件内 `#[cfg(test)]` 测试块）；单函数 `<= 80` 行、认知复杂度 `<= 15`、参数 `<= 5` 个。
 - **单写者状态模型**：各交易所采集协程通过 `mpsc` 向单一 `Engine` 投递事件；`src/` 生产代码严禁出现 `Mutex`、`RwLock`、`DashMap`、`parking_lot`。
 - **显式时间与 `f64` 边界净化**：核心状态机与防抖/陈旧度判断必须通过显式时间参数（如 `now_ms: u64`）驱动，便于毫秒级确定性回放测试；外部 `f64` 额度/利率必须在解析边界校验 `is_finite()`、非负及除零保护。
-- **生产代码零隐式崩溃**：禁止 `unwrap`、`expect`、`panic!`、`todo!`、`unimplemented!`、`dbg!` 与 `unsafe`（单测内放行 `unwrap`/`expect`/`panic!`）。
+- **生产代码零隐式崩溃**：禁止 `unwrap`、`expect`、`panic!`、`todo!`、`unimplemented!`、`dbg!`；除 `src/collectors/gate_soup.rs` 隔离 Linux `libsoup-3.0` FFI 外全仓严禁 `unsafe`（单测内放行 `unwrap`/`expect`/`panic!`）。
 
 ## 3. 反熵增日常迭代 SOP
 1. **两步提交（Two-Step Commit）**：严禁边改结构边加业务功能。先在独立提交完成纯减法/结构重塑（行为不变、测试全绿），再在下一步干净上下文新增逻辑与单测。

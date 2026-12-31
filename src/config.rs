@@ -104,7 +104,7 @@ impl AppConfig {
     pub fn is_exchange_configured(&self, exchange: Exchange) -> bool {
         match exchange {
             Exchange::Binance => self.binance.is_configured(),
-            Exchange::Bitget => false,
+            Exchange::Bitget | Exchange::Gate => false,
             Exchange::Bybit => self.bybit.is_configured(),
             Exchange::KuCoin => self.kucoin.is_configured(),
             Exchange::Okx => self.okx.is_configured(),
@@ -313,7 +313,10 @@ mod tests {
         assert_eq!(cfg.db_path, "/tmp/bm.db");
         assert_eq!(cfg.proxy_url.as_deref(), Some("socks5://127.0.0.1:7890"));
         for ex in Exchange::ALL {
-            assert_eq!(cfg.is_exchange_configured(ex), ex != Exchange::Bitget);
+            assert_eq!(
+                cfg.is_exchange_configured(ex),
+                !matches!(ex, Exchange::Bitget | Exchange::Gate)
+            );
         }
     }
 

@@ -7,6 +7,7 @@
     binance: { name: "Binance", cls: "ex-binance" },
     bitget: { name: "Bitget", cls: "ex-bitget" },
     bybit: { name: "Bybit", cls: "ex-bybit" },
+    gate: { name: "Gate", cls: "ex-gate" },
     kucoin: { name: "KuCoin", cls: "ex-kucoin" },
     okx: { name: "OKX", cls: "ex-okx" },
   };
@@ -33,6 +34,7 @@
     "bybit:spot_margin_fixed": "#fb7185",
     "bybit:crypto_loan_flex": "#c084fc",
     "bybit:crypto_loan_fixed": "#e879f9",
+    "gate:margin": "#17e6a1",
     "kucoin:margin": "#2dd4bf",
     "okx:market_loan": "#38bdf8",
     "okx:vip_loan": "#818cf8",
