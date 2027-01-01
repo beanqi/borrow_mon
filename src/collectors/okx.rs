@@ -8,8 +8,8 @@ use crate::collectors::{Sched, emit_pool, now_ms};
 use crate::config::PassphraseCreds;
 use crate::sign;
 use crate::types::{
-    CollectorEvent, Exchange, PoolKind, PoolSnapshot, RatePeriod, estimate_usdt_value,
-    parse_non_neg_f64, parse_okx_quota, parse_opt_rate,
+    CollectorEvent, Exchange, PoolKind, PoolSnapshot, QuotaBound, RatePeriod, estimate_usdt_value,
+    parse_non_neg_f64, parse_opt_rate,
 };
 
 const OKX_BASE_URL: &str = "https://www.okx.com";
@@ -39,23 +39,17 @@ struct OkxTickerItem {
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct OkxSurplusDetails {
-    #[serde(rename = "platRemainingQuota")]
-    plat_remaining_quota: Option<String>,
-}
-#[derive(Default, Deserialize)]
-#[serde(default)]
 struct OkxInterestRecord {
     ccy: String,
     rate: String,
     #[serde(rename = "interestRate")]
     interest_rate: String,
-    #[serde(rename = "platRemainingQuota")]
-    plat_remaining_quota: Option<String>,
+    #[serde(rename = "loanQuota")]
+    loan_quota: Option<String>,
     #[serde(rename = "surplusLmt")]
     surplus_lmt: Option<String>,
-    #[serde(rename = "surplusLmtDetails")]
-    surplus_lmt_details: Option<OkxSurplusDetails>,
+    #[serde(rename = "usedLmt")]
+    used_lmt: Option<String>,
 }
 #[derive(Deserialize)]
 struct OkxDataItem {
@@ -113,20 +107,35 @@ pub fn parse_okx_tickers(raw_json: &str) -> Result<HashMap<String, f64>, String>
     Ok(prices)
 }
 
-fn resolve_okx_quota_raw(rec: &OkxInterestRecord) -> Result<Option<&str>, &'static str> {
-    let top = rec.plat_remaining_quota.as_deref();
-    let nested = rec
-        .surplus_lmt_details
-        .as_ref()
-        .and_then(|d| d.plat_remaining_quota.as_deref());
-    let surplus = rec.surplus_lmt.as_deref();
-    if top.is_none() && nested.is_none() && surplus.is_none() {
-        return Err("missing platRemainingQuota and surplusLmt");
+fn resolve_okx_surplus_quota(rec: &OkxInterestRecord) -> Result<Option<(f64, QuotaBound)>, String> {
+    let (Some(raw_quota), Some(raw_surplus)) =
+        (rec.loan_quota.as_deref(), rec.surplus_lmt.as_deref())
+    else {
+        return Err("missing loanQuota or surplusLmt".to_string());
+    };
+    let (q_trim, s_trim) = (raw_quota.trim(), raw_surplus.trim());
+    if q_trim.is_empty() && s_trim.is_empty() {
+        return Ok(None);
     }
-    Ok(top
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| nested.filter(|s| !s.trim().is_empty()))
-        .or_else(|| surplus.filter(|s| !s.trim().is_empty())))
+    if q_trim.is_empty() || s_trim.is_empty() {
+        return Err("missing loanQuota or surplusLmt".to_string());
+    }
+    let loan_quota = parse_non_neg_f64(q_trim).map_err(|e| format!("loanQuota: {e}"))?;
+    let available = parse_non_neg_f64(s_trim).map_err(|e| format!("surplusLmt: {e}"))?;
+    let used_lmt = match rec.used_lmt.as_deref() {
+        Some(u) => parse_opt_rate(u)
+            .map_err(|e| format!("usedLmt: {e}"))?
+            .unwrap_or(0.0),
+        None => 0.0,
+    };
+    let acct_rem = (loan_quota - used_lmt).max(0.0);
+    let tol = (acct_rem * 1e-9).max(1e-9);
+    let bound = if acct_rem - available > tol {
+        QuotaBound::Exact
+    } else {
+        QuotaBound::LowerBound
+    };
+    Ok(Some((available, bound)))
 }
 
 fn parse_okx_record(
@@ -139,12 +148,11 @@ fn parse_okx_record(
     if asset.is_empty() {
         return Err("okx interest-limits record missing ccy".to_string());
     }
-    let Some(raw_quota) = resolve_okx_quota_raw(rec).map_err(|e| format!("okx {asset} {e}"))?
+    let Some((available, quota_bound)) =
+        resolve_okx_surplus_quota(rec).map_err(|e| format!("okx {asset} {e}"))?
     else {
         return Ok(None);
     };
-    let (available, quota_bound) =
-        parse_okx_quota(raw_quota).map_err(|e| format!("okx {asset} quota: {e}"))?;
     let rate_str = if !rec.rate.trim().is_empty() {
         &rec.rate
     } else {
@@ -244,6 +252,26 @@ async fn fetch_okx_pool(
     parse_okx_interest_limits(&body, pool, prices, ts_ms)
 }
 
+async fn emit_okx_pool(
+    tx: &mpsc::Sender<CollectorEvent>,
+    pool: PoolKind,
+    s: &mut Sched,
+    timing: (u64, u64),
+    res: Result<Vec<PoolSnapshot>, String>,
+) -> bool {
+    if pool == PoolKind::VipLoan && res.as_ref().is_ok_and(Vec::is_empty) {
+        let ts = now_ms();
+        s.fails = 0;
+        s.next_ms = timing.0.saturating_add(timing.1).max(ts + 1_000);
+        let ev = CollectorEvent::PoolUnconfigured {
+            exchange: Exchange::Okx,
+            pool,
+        };
+        return tx.send(ev).await.is_ok();
+    }
+    emit_pool(tx, (Exchange::Okx, pool), s, timing, res).await
+}
+
 async fn poll_okx_round(
     client: &reqwest::Client,
     creds: &PassphraseCreds,
@@ -272,8 +300,7 @@ async fn poll_okx_round(
         ran_prev = true;
         let t_start = now_ms();
         let res = fetch_okx_pool(client, creds, base_url, target, &prices).await;
-        let key = (Exchange::Okx, target.0);
-        if !emit_pool(tx, key, &mut s[idx], (t_start, iv_ms), res).await {
+        if !emit_okx_pool(tx, target.0, &mut s[idx], (t_start, iv_ms), res).await {
             return false;
         }
     }
@@ -345,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_okx_tickers_and_nested_lower_bound_vs_exact_quotas() {
+    fn parses_okx_tickers_and_clamped_lower_bound_vs_penetrated_exact_quotas() {
         let tickers_json = r#"{
             "code": "0",
             "data": [
@@ -364,8 +391,8 @@ mod tests {
             "data": [{
                 "debt": "0",
                 "records": [
-                    {"ccy": "BTC", "rate": "0.0001", "platRemainingQuota": ">1000"},
-                    {"ccy": "ETH", "interestRate": "0.0002", "surplusLmtDetails": {"platRemainingQuota": "480.25"}}
+                    {"ccy": "BTC", "rate": "0.0001", "loanQuota": "1400", "usedLmt": "400", "surplusLmt": "1000"},
+                    {"ccy": "ETH", "interestRate": "0.0002", "loanQuota": "56000", "usedLmt": "0", "surplusLmt": "480.25"}
                 ]
             }]
         }"#;
@@ -396,8 +423,8 @@ mod tests {
             "code": "0",
             "data": [{
                 "records": [
-                    {"ccy": "LUNA", "rate": "0.0005", "platRemainingQuota": ""},
-                    {"ccy": "USDT", "rate": "", "platRemainingQuota": "250000"}
+                    {"ccy": "LUNA", "rate": "0.0005", "loanQuota": "", "surplusLmt": ""},
+                    {"ccy": "USDT", "rate": "", "loanQuota": "15000000", "surplusLmt": "15000000"}
                 ]
             }]
         }"#;
@@ -406,12 +433,13 @@ mod tests {
                 .unwrap();
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].asset, "USDT");
-        assert_eq!(snaps[0].usdt_value, Some(250_000.0));
+        assert_eq!(snaps[0].usdt_value, Some(15_000_000.0));
+        assert_eq!(snaps[0].quota_bound, QuotaBound::LowerBound);
         assert_eq!(snaps[0].apr, None);
 
         let flat_json = r#"{
             "code": "0",
-            "data": [{"ccy": "BTC", "rate": "0.0001", "platRemainingQuota": "950.5"}]
+            "data": [{"ccy": "BTC", "rate": "0.0001", "loanQuota": "1400", "surplusLmt": "950.5"}]
         }"#;
         let flat =
             parse_okx_interest_limits(flat_json, PoolKind::VipLoan, &HashMap::new(), 42).unwrap();
@@ -419,24 +447,6 @@ mod tests {
         assert_eq!(flat[0].pool, PoolKind::VipLoan);
         assert_eq!(flat[0].available, 950.5);
         assert_eq!(flat[0].quota_bound, QuotaBound::Exact);
-
-        let live_surplus_json = r#"{
-            "code": "0",
-            "msg": "",
-            "data": [{
-                "debt": "0",
-                "records": [
-                    {"ccy": "BTC", "rate": "0.00001392", "loanQuota": "175", "surplusLmt": "175", "surplusLmtDetails": {}},
-                    {"ccy": "USDT", "rate": "0.00008784", "loanQuota": "1000000", "surplusLmt": "1000000", "surplusLmtDetails": {}}
-                ]
-            }]
-        }"#;
-        let surplus_snaps =
-            parse_okx_interest_limits(live_surplus_json, PoolKind::MarketLoan, &HashMap::new(), 99)
-                .unwrap();
-        assert_eq!(surplus_snaps.len(), 2);
-        assert_eq!(surplus_snaps[0].available, 175.0);
-        assert_eq!(surplus_snaps[1].available, 1_000_000.0);
 
         let non_vip_empty = r#"{"code":"0","msg":"","data":[{"debt":"0","records":[]}]}"#;
         let vip_empty =
@@ -446,6 +456,41 @@ mod tests {
         assert!(
             parse_okx_interest_limits(non_vip_empty, PoolKind::MarketLoan, &HashMap::new(), 99)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn classifies_okx_surplus_against_account_remaining_cap() {
+        let live_surplus_json = r#"{
+            "code": "0",
+            "msg": "",
+            "data": [{
+                "debt": "0",
+                "records": [
+                    {"ccy": "BTC", "rate": "0.00001392", "loanQuota": "1400", "usedLmt": "0", "surplusLmt": "1400"},
+                    {"ccy": "USDT", "rate": "0.00008784", "loanQuota": "15000000", "usedLmt": "3000000", "surplusLmt": "12000000"},
+                    {"ccy": "OKB", "rate": "0.0000276", "loanQuota": "9600", "usedLmt": "0", "surplusLmt": "9512.99769883"},
+                    {"ccy": "MAXED", "rate": "0.0001", "loanQuota": "500", "usedLmt": "500", "surplusLmt": "0"},
+                    {"ccy": "DRAINED", "rate": "0.0005", "loanQuota": "2000", "usedLmt": "0", "surplusLmt": "0"}
+                ]
+            }]
+        }"#;
+        let snaps =
+            parse_okx_interest_limits(live_surplus_json, PoolKind::MarketLoan, &HashMap::new(), 99)
+                .unwrap();
+        let actual: Vec<(&str, f64, QuotaBound)> = snaps
+            .iter()
+            .map(|s| (s.asset.as_str(), s.available, s.quota_bound))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("BTC", 1400.0, QuotaBound::LowerBound),
+                ("USDT", 12_000_000.0, QuotaBound::LowerBound),
+                ("OKB", 9512.99769883, QuotaBound::Exact),
+                ("MAXED", 0.0, QuotaBound::LowerBound),
+                ("DRAINED", 0.0, QuotaBound::Exact),
+            ]
         );
     }
 
@@ -465,34 +510,53 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            parse_okx_interest_limits(
-                r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001"}]}]}"#,
-                PoolKind::MarketLoan,
-                &HashMap::new(),
-                1
-            )
-            .is_err()
-        );
-
-        for bad_quota in [">", ">-50", "-0.01", "NaN", ">NaN", "inf", "corrupt"] {
-            let payload = format!(
-                r#"{{"code":"0","data":[{{"records":[{{"ccy":"BTC","rate":"0.0001","platRemainingQuota":"{bad_quota}"}}]}}]}}"#
-            );
+        for missing_required in [
+            r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001"}]}]}"#,
+            r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","platRemainingQuota":">1000"}]}]}"#,
+            r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","loanQuota":"1400"}]}]}"#,
+            r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","surplusLmt":"1400"}]}]}"#,
+            r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","loanQuota":"1400","surplusLmt":""}]}]}"#,
+            r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","loanQuota":"","surplusLmt":"1400"}]}]}"#,
+        ] {
             assert!(
-                parse_okx_interest_limits(&payload, PoolKind::MarketLoan, &HashMap::new(), 1)
-                    .is_err(),
-                "expected err for quota {bad_quota}"
+                parse_okx_interest_limits(
+                    missing_required,
+                    PoolKind::MarketLoan,
+                    &HashMap::new(),
+                    1
+                )
+                .is_err(),
+                "expected err for payload {missing_required}"
             );
         }
 
         for bad_rate in ["-0.0001", "NaN", "inf"] {
             let payload = format!(
-                r#"{{"code":"0","data":[{{"records":[{{"ccy":"BTC","rate":"{bad_rate}","platRemainingQuota":"100"}}]}}]}}"#
+                r#"{{"code":"0","data":[{{"records":[{{"ccy":"BTC","rate":"{bad_rate}","loanQuota":"100","surplusLmt":"100"}}]}}]}}"#
             );
             assert!(
                 parse_okx_interest_limits(&payload, PoolKind::VipLoan, &HashMap::new(), 1).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn rejects_okx_corrupt_quota_and_used_lmt_numbers() {
+        for bad_num in [">1000", "-0.01", "NaN", "inf", "corrupt"] {
+            for (lq, sl, ul) in [
+                (bad_num, "100", "0"),
+                ("100", bad_num, "0"),
+                ("100", "100", bad_num),
+            ] {
+                let payload = format!(
+                    r#"{{"code":"0","data":[{{"records":[{{"ccy":"BTC","rate":"0.0001","loanQuota":"{lq}","surplusLmt":"{sl}","usedLmt":"{ul}"}}]}}]}}"#
+                );
+                assert!(
+                    parse_okx_interest_limits(&payload, PoolKind::MarketLoan, &HashMap::new(), 1)
+                        .is_err(),
+                    "expected err for ({lq}, {sl}, {ul})"
+                );
+            }
         }
     }
 
@@ -538,11 +602,15 @@ mod tests {
                             match params.get("type").map(String::as_str) {
                                 Some("2") => {
                                     mh.fetch_add(1, Ordering::Relaxed);
-                                    r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","platRemainingQuota":">1000"}]}]}"#
+                                    r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.0001","loanQuota":"1400","surplusLmt":"1400"}]}]}"#
                                 }
                                 Some("1") => {
-                                    vh.fetch_add(1, Ordering::Relaxed);
-                                    r#"{"code":"50000","msg":"vip transient error"}"#
+                                    let n = vh.fetch_add(1, Ordering::Relaxed);
+                                    match n {
+                                        0 | 1 => r#"{"code":"50000","msg":"vip transient error"}"#,
+                                        2 => r#"{"code":"0","data":[{"debt":"","records":[]}]}"#,
+                                        _ => r#"{"code":"0","data":[{"records":[{"ccy":"BTC","rate":"0.00008","loanQuota":"50","surplusLmt":"42.5"}]}]}"#,
+                                    }
                                 }
                                 _ => r#"{"code":"50000","msg":"bad type"}"#,
                             }
@@ -602,11 +670,64 @@ mod tests {
         assert_eq!(market_hits.load(Ordering::Relaxed), 1);
         assert_eq!(vip_hits.load(Ordering::Relaxed), 2);
         assert_eq!(scheds[1].fails, 2);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            CollectorEvent::PoolError {
+                pool: PoolKind::VipLoan,
+                ..
+            }
+        ));
+
+        // 3rd & 4th VipLoan hits verify <VIP5 empty -> PoolUnconfigured -> VIP5+ PoolBatch recovery
+        verify_vip_empty_unconfigured_and_recovery(
+            &client,
+            &creds,
+            &base_url,
+            &mut scheds,
+            (&tx, &mut rx),
+        )
+        .await;
 
         scheds[0].next_ms = 0;
         scheds[1].next_ms = u64::MAX;
         assert!(poll_okx_round(&client, &creds, &base_url, 60_000, (&mut scheds, &tx)).await);
         assert_eq!(market_hits.load(Ordering::Relaxed), 2);
-        assert_eq!(vip_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(vip_hits.load(Ordering::Relaxed), 4);
+    }
+
+    async fn verify_vip_empty_unconfigured_and_recovery(
+        client: &reqwest::Client,
+        creds: &PassphraseCreds,
+        base_url: &str,
+        scheds: &mut [Sched; 2],
+        ch: (
+            &mpsc::Sender<CollectorEvent>,
+            &mut mpsc::Receiver<CollectorEvent>,
+        ),
+    ) {
+        let (tx, rx) = ch;
+        scheds[1].next_ms = 0;
+        let t_unconf = now_ms();
+        assert!(poll_okx_round(client, creds, base_url, 60_000, (scheds, tx)).await);
+        assert_eq!(scheds[1].fails, 0);
+        assert!(scheds[1].next_ms >= t_unconf + 60_000);
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            CollectorEvent::PoolUnconfigured {
+                exchange: Exchange::Okx,
+                pool: PoolKind::VipLoan,
+            }
+        );
+
+        scheds[1].next_ms = 0;
+        assert!(poll_okx_round(client, creds, base_url, 60_000, (scheds, tx)).await);
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            CollectorEvent::PoolBatch {
+                pool: PoolKind::VipLoan,
+                ref snapshots,
+                ..
+            } if snapshots.len() == 1 && snapshots[0].quota_bound == QuotaBound::Exact
+        ));
     }
 }

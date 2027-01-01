@@ -314,15 +314,6 @@ pub fn parse_opt_rate(raw: &str) -> Result<Option<f64>, String> {
     }
 }
 
-pub fn parse_okx_quota(raw: &str) -> Result<(f64, QuotaBound), String> {
-    let s = raw.trim();
-    if let Some(rest) = s.strip_prefix('>') {
-        parse_non_neg_f64(rest).map(|v| (v, QuotaBound::LowerBound))
-    } else {
-        parse_non_neg_f64(s).map(|v| (v, QuotaBound::Exact))
-    }
-}
-
 pub fn estimate_usdt_value(
     asset: &str,
     amount: f64,
@@ -436,25 +427,6 @@ mod tests {
         assert_eq!(parse_opt_rate("0.05").unwrap(), Some(0.05));
         for bad in ["-0.1", "NaN", "inf"] {
             assert!(parse_opt_rate(bad).is_err());
-        }
-    }
-
-    #[test]
-    fn okx_quota_parser() {
-        assert_eq!(
-            parse_okx_quota(">1000").unwrap(),
-            (1000.0, QuotaBound::LowerBound)
-        );
-        assert_eq!(
-            parse_okx_quota(" > 2500.75 ").unwrap(),
-            (2500.75, QuotaBound::LowerBound)
-        );
-        assert_eq!(
-            parse_okx_quota("950.5").unwrap(),
-            (950.5, QuotaBound::Exact)
-        );
-        for bad in ["", ">", ">-10", "-1", ">NaN", "inf"] {
-            assert!(parse_okx_quota(bad).is_err(), "expected err for {bad:?}");
         }
     }
 

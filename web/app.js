@@ -57,7 +57,7 @@
     healthy: { text: "正常", badgeCls: "badge-healthy", cardCls: "state-healthy" },
     backoff: { text: "限频/重试退避", badgeCls: "badge-backoff", cardCls: "state-backoff" },
     stale: { text: "数据失联陈旧", badgeCls: "badge-stale", cardCls: "state-stale" },
-    unconfigured: { text: "待填 API Key", badgeCls: "badge-unconfigured", cardCls: "state-unconfigured" },
+    unconfigured: { text: "待填 Key / 未开通", badgeCls: "badge-unconfigured", cardCls: "state-unconfigured" },
   };
 
   const ROW_STATUS_META = {
@@ -478,7 +478,7 @@
         const isFilteredHere = isCardActiveFilter(c.exchange, c.pool);
         const ageStr =
           c.state === "unconfigured"
-            ? "未配置凭证"
+            ? "未配置或未开通"
             : isFiniteNum(c.last_ok_ts_ms) && c.last_ok_ts_ms > 0
               ? formatRelativeAge(c.last_ok_ts_ms, now)
               : "尚无成功帧";
@@ -501,7 +501,7 @@
           noteHtml = `<div class="collector-note note-backoff">退避原因: ${escapeHtml(errMsg)}</div>`;
           tooltipLines.push(`退避错误: ${errMsg}`);
         } else if (c.state === "unconfigured") {
-          noteHtml = `<div class="collector-note note-muted">需配置交易所 API Key 启用采集</div>`;
+          noteHtml = `<div class="collector-note note-muted">需配置 API Key 或开通对应借贷权限</div>`;
         } else {
           noteHtml = `<div class="collector-note note-muted">点击按此借贷池筛选列表</div>`;
         }
